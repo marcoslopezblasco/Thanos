@@ -17,6 +17,21 @@ export interface Market {
   rules: string;
   event_title: string;
   outcomes: string[];
+  fees_enabled?: boolean;
+  fee_type?: string;
+  fee_schedule?: {
+    rate?: number | string;
+    exponent?: number | string;
+    takerOnly?: boolean;
+    rebateRate?: number | string;
+  };
+  taker_base_fee?: number | string;
+  poly_fee_info?: {
+    rate?: number | string;
+    exponent?: number | string;
+    source?: string;
+  };
+  poly_fee_source?: string;
   live_source?: "websocket" | "websocket-cache" | "rest-bootstrap" | "rest-fallback" | "rest";
   live_updated_at?: string;
   clobTokenIds?: string[];
@@ -80,6 +95,7 @@ export interface WhitelistedPair {
   polyTitle: string;
   kalshiId: string;
   kalshiTitle: string;
+  yesMapping?: "kalshi_yes" | "kalshi_no" | "unknown";
   addedAt: string;
 }
 
@@ -95,6 +111,7 @@ export interface ArbitragePosition {
   kalshiEndDate: string;
   // Trade structure
   direction: "A" | "B";
+  yesMapping?: "kalshi_yes" | "kalshi_no" | "unknown";
   polyAction: "YES" | "NO";
   kalshiAction: "YES" | "NO";
   // Entry prices (per contract)
@@ -119,6 +136,21 @@ export interface ArbitragePosition {
   source?: "manual" | "bot";
   executionMode?: "paper" | "live";
   closeReason?: string;
+  recoveryState?: "one_sided" | "recovery_stopped" | "paired_after_recovery" | "terminal_one_sided";
+  filledVenue?: "polymarket" | "kalshi";
+  missingVenue?: "polymarket" | "kalshi";
+  recoveryAttempts?: number;
+  lastRecoveryError?: string;
+  recoveryCompletedAt?: string;
+  recoveryStoppedAt?: string;
+  recoveryStopReason?: string;
+  terminalFullResolutionDate?: string;
+  terminalMissingVenue?: "polymarket" | "kalshi";
+  terminalFilledVenue?: "polymarket" | "kalshi";
+  terminalMissingStatus?: string;
+  terminalFilledStatus?: string;
+  terminalMissingResult?: string;
+  terminalFilledResult?: string;
 }
 
 export interface MarketFilters {

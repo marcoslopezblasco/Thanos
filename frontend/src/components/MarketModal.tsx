@@ -15,7 +15,7 @@ interface MarketModalProps {
   onAddInterested: () => void;
   onRemoveInterested: () => void;
   onClose: () => void;
-  onWhitelistPair?: (poly: Market, kalshi: Market) => void;
+  onWhitelistPair?: (poly: Market, kalshi: Market, yesMapping?: AiPairReview["yesMapping"]) => void;
   whitelistedPairIds?: Set<string>;
   whitelistedPairs?: WhitelistedPair[];
   onReviewPairs?: (pairs: PairReviewCandidate[], force?: boolean) => Promise<void>;
@@ -25,6 +25,7 @@ interface CounterpartSuggestion {
   candidate: SuggestedCandidate;
   market: Market;
   review: AiPairReview | undefined;
+  yesMapping?: AiPairReview["yesMapping"];
   origin: "suggested" | "whitelisted";
 }
 
@@ -81,6 +82,7 @@ export function MarketModal({
           },
           market: peer,
           review: pairReviews[pairKey],
+          yesMapping: pair.yesMapping,
           origin: "whitelisted",
         };
       })
@@ -96,7 +98,7 @@ export function MarketModal({
           const peer = marketByKey.get(`${candidate.peerSource}:${candidate.peerId}`);
           if (!peer) return null;
           const review = pairReviews[candidate.pairKey];
-          return { candidate, market: peer, review, origin: "suggested" as const };
+          return { candidate, market: peer, review, yesMapping: review?.yesMapping, origin: "suggested" as const };
         })
         .filter((item): item is CounterpartSuggestion => item !== null)
         .sort((a, b) => candidateSortScore(b.review, b.candidate) - candidateSortScore(a.review, a.candidate))
@@ -186,10 +188,10 @@ export function MarketModal({
               )}
             </div>
             <div className="space-y-2">
-              {counterparts.map(({ candidate, market: cp, review, origin }) => {
+              {counterparts.map(({ candidate, market: cp, review, yesMapping, origin }) => {
                 const poly = market.source === "polymarket" ? market : cp;
                 const kalshi = market.source === "kalshi" ? market : cp;
-                const edge = computeEdge(poly, kalshi);
+                const edge = computeEdge(poly, kalshi, yesMapping);
                 const pairId = `${poly.id}::${kalshi.id}`;
                 const alreadyWhitelisted = whitelistedPairIds?.has(pairId) ?? false;
                 const preferred = candidate.pairKey === preferredPairKey;
@@ -256,7 +258,7 @@ export function MarketModal({
                         )}
                         {onWhitelistPair && (
                           <button
-                            onClick={() => onWhitelistPair(poly, kalshi)}
+                            onClick={() => onWhitelistPair(poly, kalshi, yesMapping)}
                             disabled={alreadyWhitelisted}
                             className={`text-xs font-semibold px-2 py-1 rounded transition-colors ${
                               alreadyWhitelisted
@@ -354,27 +356,32 @@ function Stat({ label, value }: { label: string; value: string }) {
 
 function getFees(): { polyFee: number; kalshiFee: number } {
   try {
-    return { polyFee: 0.02, kalshiFee: 0.07, ...JSON.parse(localStorage.getItem("thanos:fees") ?? "{}") };
+    const raw = localStorage.getItem("arbitroly:fees") ?? localStorage.getItem("thanos:fees") ?? "{}";
+    return { polyFee: 0.02, kalshiFee: 0.07, ...JSON.parse(raw) };
   } catch {
     return { polyFee: 0.02, kalshiFee: 0.07 };
   }
 }
 
-function computeEdge(poly: Market, kalshi: Market): number | null {
+function computeEdge(poly: Market, kalshi: Market, yesMapping?: AiPairReview["yesMapping"]): number | null {
   const { polyFee, kalshiFee } = getFees();
+  const inverse = yesMapping === "kalshi_no";
 
   let edgeA: number | null = null;
   let edgeB: number | null = null;
 
-  // Direction A: buy YES on Polymarket + buy NO on Kalshi
-  if (poly.yes_ask > 0 && kalshi.no_ask > 0) {
+  const kalshiAAsk = inverse ? kalshi.yes_ask : kalshi.no_ask;
+  const kalshiBAsk = inverse ? kalshi.no_ask : kalshi.yes_ask;
+
+  // Direction A: buy Poly YES + the Kalshi side that covers Poly NO
+  if (poly.yes_ask > 0 && kalshiAAsk > 0) {
     const polyEff   = poly.yes_ask * (1 + polyFee);
-    const kalshiEff = kalshi.no_ask + kalshiFee * kalshi.no_ask * (1 - kalshi.no_ask);
+    const kalshiEff = kalshiAAsk + kalshiFee * kalshiAAsk * (1 - kalshiAAsk);
     edgeA = 1 - polyEff - kalshiEff;
   }
-  // Direction B: buy YES on Kalshi + buy NO on Polymarket
-  if (kalshi.yes_ask > 0 && poly.no_ask > 0) {
-    const kalshiEff = kalshi.yes_ask + kalshiFee * kalshi.yes_ask * (1 - kalshi.yes_ask);
+  // Direction B: buy Poly NO + the Kalshi side that covers Poly YES
+  if (kalshiBAsk > 0 && poly.no_ask > 0) {
+    const kalshiEff = kalshiBAsk + kalshiFee * kalshiBAsk * (1 - kalshiBAsk);
     const polyEff   = poly.no_ask * (1 + polyFee);
     edgeB = 1 - kalshiEff - polyEff;
   }

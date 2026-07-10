@@ -9,14 +9,16 @@ import asyncio
 import httpx
 from ai_pair_review import pair_review_status, review_pair_batch
 from bot_engine import BotModeRequest, BotSettingsUpdate, bot_controller
-from polymarket import fetch_all_markets as fetch_polymarket, fetch_balance as fetch_poly_balance
+from polymarket_data import fetch_all_markets as fetch_polymarket, fetch_balance as fetch_poly_balance
 from kalshi import BASE_URL as KALSHI_BASE_URL, _build_auth_headers as kalshi_auth_headers, fetch_all_markets as fetch_kalshi, fetch_balance as fetch_kalshi_balance
 from market_stream import market_stream
 from cache import cache
+from polymarket_redeemer import polymarket_redeemer
+from settlement_reconciler import settlement_reconciler
 from store import store
 from trading import EXECUTION_VERSION, CloseTradeRequest, OpenTradeRequest, execute_close_trade, execute_open_trade
 
-app = FastAPI(title="Thanos - Arb Market Explorer")
+app = FastAPI(title="Arbitroly - Arb Market Explorer")
 
 app.add_middleware(
     CORSMiddleware,
@@ -27,14 +29,57 @@ app.add_middleware(
 )
 
 
+def _upstream_error_message(name: str, exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = exc.response.status_code
+        return f"{name} upstream API returned {status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{name} upstream API timed out"
+    if isinstance(exc, httpx.RequestError):
+        return f"{name} upstream API request failed"
+    return f"{name} upstream API failed"
+
+
+async def _fetch_markets(
+    name: str,
+    fetcher,
+    cache_getter,
+    stale_cache_getter,
+    cache_setter,
+    cache_age_getter,
+    filters: dict[str, Any],
+    force_refresh: bool,
+) -> tuple[list[dict], bool, str | None]:
+    if not force_refresh:
+        cached = cache_getter(**filters)
+        if cached is not None:
+            return cached, True, None
+
+    try:
+        markets = await fetcher(**filters)
+        cache_setter(markets, **filters)
+        return markets, False, None
+    except httpx.HTTPError as exc:
+        cached = stale_cache_getter(**filters)
+        if cached is not None:
+            age = cache_age_getter()
+            age_text = f" from {int(age)}s-old cache" if age is not None else " from cache"
+            return cached, True, f"{_upstream_error_message(name, exc)}; showing {name} data{age_text}."
+        raise HTTPException(status_code=502, detail=_upstream_error_message(name, exc)) from exc
+
+
 @app.on_event("startup")
 async def startup_event():
     await market_stream.start()
     await bot_controller.start()
+    await polymarket_redeemer.start()
+    await settlement_reconciler.start()
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    await settlement_reconciler.shutdown()
+    await polymarket_redeemer.shutdown()
     await bot_controller.shutdown()
     await market_stream.shutdown()
 
@@ -46,7 +91,7 @@ async def get_polymarket_markets(
     end_date_max: str = Query(default="", description="ISO8601 max end date, e.g. 2026-07-01"),
     volume_min: float = Query(default=0, description="Minimum volume in USD"),
     liquidity_min: float = Query(default=0, description="Minimum liquidity in USD"),
-    max_pages: int = Query(default=50, ge=1, description="Max pages to fetch from upstream API"),
+    max_pages: int = Query(default=5, ge=1, description="Max pages to fetch from upstream API"),
     force_refresh: bool = Query(default=False, description="Bypass cache"),
 ):
     filters = dict(
@@ -57,19 +102,16 @@ async def get_polymarket_markets(
         max_pages=max_pages,
     )
 
-    if not force_refresh:
-        cached = cache.get_polymarket(**filters)
-        if cached is not None:
-            markets = cached
-            from_cache = True
-        else:
-            markets = await fetch_polymarket(**filters)
-            cache.set_polymarket(markets, **filters)
-            from_cache = False
-    else:
-        markets = await fetch_polymarket(**filters)
-        cache.set_polymarket(markets, **filters)
-        from_cache = False
+    markets, from_cache, warning = await _fetch_markets(
+        "Polymarket",
+        fetch_polymarket,
+        cache.get_polymarket,
+        cache.get_polymarket_stale,
+        cache.set_polymarket,
+        lambda: cache.poly_age_seconds,
+        filters,
+        force_refresh,
+    )
 
     if search:
         search_lower = search.lower()
@@ -80,6 +122,7 @@ async def get_polymarket_markets(
         "count": len(markets),
         "from_cache": from_cache,
         "cache_age_seconds": cache.poly_age_seconds,
+        "warning": warning,
     }
 
 
@@ -90,7 +133,7 @@ async def get_kalshi_markets(
     end_date_max: str = Query(default="", description="ISO8601 max end date, e.g. 2026-07-01"),
     volume_min: float = Query(default=0, description="Minimum volume in USD"),
     liquidity_min: float = Query(default=0, description="Minimum liquidity in USD"),
-    max_pages: int = Query(default=50, ge=1, description="Max pages to fetch from upstream API"),
+    max_pages: int = Query(default=5, ge=1, description="Max pages to fetch from upstream API"),
     force_refresh: bool = Query(default=False, description="Bypass cache"),
 ):
     filters = dict(
@@ -101,19 +144,16 @@ async def get_kalshi_markets(
         max_pages=max_pages,
     )
 
-    if not force_refresh:
-        cached = cache.get_kalshi(**filters)
-        if cached is not None:
-            markets = cached
-            from_cache = True
-        else:
-            markets = await fetch_kalshi(**filters)
-            cache.set_kalshi(markets, **filters)
-            from_cache = False
-    else:
-        markets = await fetch_kalshi(**filters)
-        cache.set_kalshi(markets, **filters)
-        from_cache = False
+    markets, from_cache, warning = await _fetch_markets(
+        "Kalshi",
+        fetch_kalshi,
+        cache.get_kalshi,
+        cache.get_kalshi_stale,
+        cache.set_kalshi,
+        lambda: cache.kalshi_age_seconds,
+        filters,
+        force_refresh,
+    )
 
     if search:
         search_lower = search.lower()
@@ -124,6 +164,7 @@ async def get_kalshi_markets(
         "count": len(markets),
         "from_cache": from_cache,
         "cache_age_seconds": cache.kalshi_age_seconds,
+        "warning": warning,
     }
 
 
@@ -153,6 +194,7 @@ async def get_market_depth(
     max_bet_dollars: float = Query(default=100_000.0, description="Hard cap on ideal bet in USD"),
     poly_fee: float = Query(default=0.0, ge=0.0, le=1.0, description="Polymarket taker fee rate"),
     kalshi_fee: float = Query(default=0.0, ge=0.0, le=1.0, description="Kalshi fee rate applied as rate * P * (1-P)"),
+    yes_mapping: str = Query(default="kalshi_yes", description="Whether Polymarket YES maps to Kalshi YES or Kalshi NO"),
 ):
     """
     Analyse order-book depth for an arb pair and return the ideal bet size —
@@ -167,6 +209,7 @@ async def get_market_depth(
         max_bet_dollars,
         poly_fee,
         kalshi_fee,
+        "kalshi_no" if yes_mapping == "kalshi_no" else "kalshi_yes",
     )
 
 
@@ -226,6 +269,49 @@ async def get_balances():
     return {"polymarket": poly, "kalshi": kalshi}
 
 
+@app.get("/api/polymarket/redeemer/status")
+async def get_polymarket_redeemer_status():
+    return polymarket_redeemer.status()
+
+
+@app.post("/api/polymarket/redeemer/scan")
+async def scan_polymarket_redeemer(execute: bool = Query(default=True)):
+    try:
+        summary = await polymarket_redeemer.scan_once(execute=execute, trigger="manual")
+        return {"summary": summary, "status": polymarket_redeemer.status()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/settlements/status")
+async def get_settlement_reconciler_status():
+    return settlement_reconciler.status()
+
+
+@app.post("/api/settlements/scan")
+async def scan_settlements():
+    try:
+        summary = await settlement_reconciler.scan_once("manual")
+        return {"summary": summary, "status": settlement_reconciler.status()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/pnl/ledger")
+async def list_pnl_ledger(
+    event_type: str = Query(default=""),
+    status: str = Query(default=""),
+    limit: int = Query(default=200, ge=1, le=2000),
+):
+    return {
+        "entries": store.list_ledger_entries(
+            event_type=event_type or None,
+            status=status or None,
+            limit=limit,
+        )
+    }
+
+
 @app.get("/api/whitelist")
 async def list_whitelist():
     return {"pairs": store.list_whitelisted_pairs()}
@@ -252,6 +338,15 @@ async def import_whitelist(payload: dict[str, Any]):
 async def delete_whitelist_pair(pair_id: str):
     store.delete_whitelisted_pair(pair_id)
     return {"status": "ok", "pairs": store.list_whitelisted_pairs()}
+
+
+@app.post("/api/whitelist/delete")
+async def delete_whitelist_pairs(payload: dict[str, Any]):
+    pair_ids = payload.get("ids") if isinstance(payload, dict) else None
+    if not isinstance(pair_ids, list):
+        raise HTTPException(status_code=400, detail="Expected body: { ids: [...] }")
+    deleted = store.delete_whitelisted_pairs([str(pair_id) for pair_id in pair_ids])
+    return {"status": "ok", "deleted": deleted, "pairs": store.list_whitelisted_pairs()}
 
 
 @app.get("/api/positions")
@@ -359,7 +454,10 @@ async def update_bot_settings(update: BotSettingsUpdate):
 
 @app.post("/api/bot/mode")
 async def set_bot_mode(req: BotModeRequest):
-    return await bot_controller.set_mode(req.mode)
+    try:
+        return await bot_controller.set_mode(req.mode)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/bot/scan")
@@ -374,6 +472,12 @@ async def test_bot_telegram():
         return await bot_controller.send_test_telegram()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/bot/execution-smoke/pass")
+async def mark_bot_execution_smoke_passed(payload: dict[str, Any] | None = None):
+    note = str((payload or {}).get("note") or "")
+    return bot_controller.mark_execution_smoke_passed(note)
 
 
 @app.get("/api/diagnostics/kalshi")

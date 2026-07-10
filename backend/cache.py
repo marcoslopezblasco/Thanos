@@ -20,15 +20,19 @@ class MarketCache:
     def _make_key(self, **filters) -> str:
         return str(sorted(filters.items()))
 
-    def get_polymarket(self, **filters) -> list[dict] | None:
+    def _get(self, entry: CacheEntry, allow_stale: bool, **filters) -> list[dict] | None:
         key = self._make_key(**filters)
-        if (
-            self._poly_cache.filters_key == key
-            and self._poly_cache.data
-            and (time.time() - self._poly_cache.timestamp) < self._ttl
-        ):
-            return self._poly_cache.data
+        if entry.filters_key != key or not entry.data:
+            return None
+        if allow_stale or (time.time() - entry.timestamp) < self._ttl:
+            return entry.data
         return None
+
+    def get_polymarket(self, **filters) -> list[dict] | None:
+        return self._get(self._poly_cache, False, **filters)
+
+    def get_polymarket_stale(self, **filters) -> list[dict] | None:
+        return self._get(self._poly_cache, True, **filters)
 
     def set_polymarket(self, data: list[dict], **filters):
         self._poly_cache = CacheEntry(
@@ -38,14 +42,10 @@ class MarketCache:
         )
 
     def get_kalshi(self, **filters) -> list[dict] | None:
-        key = self._make_key(**filters)
-        if (
-            self._kalshi_cache.filters_key == key
-            and self._kalshi_cache.data
-            and (time.time() - self._kalshi_cache.timestamp) < self._ttl
-        ):
-            return self._kalshi_cache.data
-        return None
+        return self._get(self._kalshi_cache, False, **filters)
+
+    def get_kalshi_stale(self, **filters) -> list[dict] | None:
+        return self._get(self._kalshi_cache, True, **filters)
 
     def set_kalshi(self, data: list[dict], **filters):
         self._kalshi_cache = CacheEntry(

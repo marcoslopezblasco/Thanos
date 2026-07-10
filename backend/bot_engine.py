@@ -8,20 +8,34 @@ import httpx
 from pydantic import BaseModel, Field
 
 import kalshi as kalshi_data
-import polymarket as poly_data
+import polymarket_data as poly_data
 from arb_math import (
     calc_trade,
     calc_trade_for_contracts,
     calc_unrealized_pnl,
     compute_edges,
+    direction_actions,
     hours_to_earliest_close,
+    kalshi_fee,
+    poly_fee_per_contract,
     position_from_trade,
     side_ask,
     side_bid,
 )
 from market_stream import market_stream
 from store import store, utc_now
-from trading import CloseTradeRequest, OpenTradeRequest, execute_close_trade, execute_open_trade
+from trading import (
+    CloseTradeRequest,
+    CounterpartFillRequest,
+    LiquidityMiss,
+    OneSidedOpenError,
+    OpenTradeRequest,
+    RecoverableExecutionMiss,
+    execute_close_trade,
+    execute_counterpart_fill,
+    execute_open_trade,
+    min_poly_market_buy_contracts,
+)
 
 
 BotMode = Literal["off", "test", "on"]
@@ -29,6 +43,8 @@ ExecutionStrategy = Literal["sequential", "concurrent_fok"]
 _UNSET = object()
 BOT_OPEN_LIQUIDITY_BUFFER = Decimal("0.75")
 BOT_OPEN_MAX_ATTEMPTS = 2
+BOT_OPEN_MISS_COOLDOWN_SECONDS = 45
+BOT_OPEN_COOLDOWNS_STATE_KEY = "bot_open_pair_cooldowns"
 
 
 class BotModeRequest(BaseModel):
@@ -68,6 +84,10 @@ class BotSettingsUpdate(BaseModel):
     market_data_max_age_ms: int | None = Field(default=None, ge=100, le=60_000)
     balance_cache_seconds: float | None = Field(default=None, ge=0, le=300)
     execution_strategy: ExecutionStrategy | None = None
+    settlement_reconciliation_enabled: bool | None = None
+    settlement_reconciliation_interval_seconds: int | None = Field(default=None, ge=30, le=3600)
+    require_execution_smoke_test: bool | None = None
+    block_live_trading_on_one_sided: bool | None = None
     telegram_enabled: bool | None = None
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
@@ -118,9 +138,18 @@ class BotController:
             "dailyRealizedPnl": store.daily_realized_pnl(),
             "consecutiveFailures": store.get_state("bot_consecutive_failures", 0) or 0,
             "marketData": market_stream.status(),
+            "executionHealth": self._execution_health(settings),
         }
 
     async def set_mode(self, mode: BotMode) -> dict[str, Any]:
+        settings_before = store.get_bot_settings()
+        if mode == "on":
+            health = self._execution_health(settings_before)
+            if not health.get("canEnterLiveMode", health["canOpenLiveTrades"]):
+                blockers = health.get("modeBlockers") or health["blockers"]
+                message = "Live mode blocked by execution health gate: " + "; ".join(blockers)
+                store.log("error", "execution_health_block", message, health)
+                raise RuntimeError(message)
         settings = store.set_bot_mode(mode)
         self._warmup_complete = False
         store.set_state("bot_warmup_complete", False)
@@ -169,8 +198,14 @@ class BotController:
 
     async def send_test_telegram(self) -> dict[str, Any]:
         settings = store.get_bot_settings()
-        await self._send_telegram(settings, "Thanos bot Telegram test notification.")
+        await self._send_telegram(settings, "Arbitroly bot Telegram test notification.")
         return {"status": "sent"}
+
+    def mark_execution_smoke_passed(self, note: str = "") -> dict[str, Any]:
+        payload = {"passedAt": utc_now(), "note": note}
+        store.set_state("live_execution_smoke", payload)
+        store.log("info", "execution_smoke_passed", "Live execution smoke test marked passed", payload)
+        return self.status()
 
     async def _loop(self) -> None:
         trigger = "scheduled"
@@ -270,14 +305,28 @@ class BotController:
         try:
             poly_markets, kalshi_markets = await market_stream.get_pair_markets(poly_ids, kalshi_ids)
         except Exception as exc:
-            await self._record_error(settings, summary, "market_fetch_failed", str(exc))
+            await self._record_error(
+                settings,
+                summary,
+                "market_fetch_failed",
+                self._exception_message(exc, "Market fetch failed while refreshing live pair prices"),
+                {
+                    "exceptionType": exc.__class__.__name__,
+                    "polyIds": len(poly_ids),
+                    "kalshiIds": len(kalshi_ids),
+                },
+            )
             self._finish_scan(started_at, summary)
             return summary
 
         poly_by_id = {m["id"]: m for m in poly_markets}
         kalshi_by_id = {m["id"]: m for m in kalshi_markets}
 
+        await self._evaluate_recoveries(settings, summary, positions_to_close, poly_by_id, kalshi_by_id, allow_execute)
+        positions_to_close = self._scope_positions_for_market_change(store.list_positions("open"), market_change)
         await self._evaluate_closes(settings, summary, positions_to_close, poly_by_id, kalshi_by_id, allow_execute)
+        all_open_positions = store.list_positions("open")
+        await self._evaluate_analog_recoveries(settings, summary, pairs, all_open_positions, poly_by_id, kalshi_by_id, allow_execute)
         all_open_positions = store.list_positions("open")
         await self._evaluate_opens(settings, summary, pairs, all_open_positions, poly_by_id, kalshi_by_id, allow_execute)
 
@@ -297,21 +346,45 @@ class BotController:
         if not settings.get("open_enabled", True):
             return
 
+        health = self._execution_health(settings)
+        summary["executionHealth"] = health
+        if settings["mode"] == "on" and not health["canOpenLiveTrades"]:
+            self._reject(
+                summary,
+                "execution_health",
+                "execution_health_block",
+                "New live opens are blocked by execution health gate",
+                health,
+            )
+            return
+
         balances = await self._fetch_balances(settings, summary) if settings["mode"] == "on" else None
         if settings["mode"] == "on" and balances is None:
             return
-        blocking_positions = [p for p in open_positions if self._blocks_new_open(settings, p)]
-        current_capital = sum(float(p.get("totalCapital") or 0) for p in blocking_positions)
-        open_count = len(blocking_positions)
+        capital_positions = [p for p in open_positions if self._counts_toward_capital_limit(settings, p)]
+        open_slot_positions = [p for p in open_positions if self._counts_toward_open_position_limit(settings, p)]
+        duplicate_positions = [p for p in open_positions if self._blocks_duplicate_pair_open(settings, p)]
+        current_capital = sum(float(p.get("totalCapital") or 0) for p in capital_positions)
+        open_count = len(open_slot_positions)
 
         for pair in pairs:
             pair_id = pair["id"]
+            cooldown = self._open_pair_cooldown(pair_id)
+            if cooldown:
+                self._reject(
+                    summary,
+                    pair_id,
+                    "execution_cooldown",
+                    "Pair is cooling down after a recoverable live entry miss",
+                    cooldown,
+                )
+                continue
             poly = poly_by_id.get(pair["polyId"])
             kalshi = kalshi_by_id.get(pair["kalshiId"])
             if not poly or not kalshi:
                 self._reject(summary, pair_id, "missing_live_market", "Live market data unavailable")
                 continue
-            if any(p.get("polyId") == pair["polyId"] and p.get("kalshiId") == pair["kalshiId"] for p in blocking_positions):
+            if any(p.get("polyId") == pair["polyId"] and p.get("kalshiId") == pair["kalshiId"] for p in duplicate_positions):
                 self._reject(summary, pair_id, "already_open", "Pair already has an open dashboard position")
                 continue
             if self._too_close_to_expiry(settings, poly, kalshi):
@@ -330,6 +403,7 @@ class BotController:
                 float(settings["fixed_trade_dollars"]),
                 float(settings["poly_fee"]),
                 float(settings["kalshi_fee"]),
+                pair.get("yesMapping"),
             )
             if not trade:
                 self._reject(summary, pair_id, "missing_prices", "Both directions lack complete ask prices")
@@ -348,6 +422,23 @@ class BotController:
             if contracts < 1:
                 self._reject(summary, pair_id, "size_below_one_contract", "Fixed trade size rounds below 1 contract")
                 continue
+            min_poly_contracts = int(min_poly_market_buy_contracts(Decimal(str(trade["polyAsk"]))))
+            if contracts < min_poly_contracts:
+                self._reject(
+                    summary,
+                    pair_id,
+                    "size_below_polymarket_minimum",
+                    (
+                        "Fixed trade size is below the Polymarket $1 market-buy minimum "
+                        f"({contracts} contracts, needs {min_poly_contracts})"
+                    ),
+                    {
+                        "contracts": contracts,
+                        "minContracts": min_poly_contracts,
+                        "polyAsk": trade["polyAsk"],
+                    },
+                )
+                continue
 
             depth_info = await self._depth_ok(settings, pair, trade, summary)
             if not depth_info:
@@ -360,26 +451,12 @@ class BotController:
                 contracts,
                 float(settings["poly_fee"]),
                 float(settings["kalshi_fee"]),
+                pair.get("yesMapping"),
+                poly_market=poly,
             )
             if not sized_trade:
                 self._reject(summary, pair_id, "sizing_failed", "Could not calculate whole-contract trade")
                 continue
-            min_contracts = math.ceil(1.0 / float(sized_trade["polyAsk"]))
-            poly_gross_spend = contracts * float(sized_trade["polyAsk"])
-            if poly_gross_spend < 1.0:
-                min_total = min_contracts * (float(sized_trade["polyAsk"]) + float(sized_trade["kalshiAsk"]))
-                self._reject(
-                    summary,
-                    pair_id,
-                    "size_below_polymarket_minimum",
-                    (
-                        f"Minimum for this pair is {min_contracts} contracts, about ${min_total:.2f} "
-                        "total at current prices before fees."
-                    ),
-                    {"contracts": contracts, "minContracts": min_contracts, "polySpend": poly_gross_spend},
-                )
-                continue
-
             if balances and not self._balances_cover(balances, sized_trade):
                 self._reject(summary, pair_id, "insufficient_balance", "Available balances cannot cover both legs")
                 continue
@@ -405,18 +482,22 @@ class BotController:
             try:
                 position = await self._open_position(settings, pair, poly, kalshi, sized_trade)
                 open_positions.append(position)
-                blocking_positions.append(position)
+                capital_positions.append(position)
+                open_slot_positions.append(position)
+                duplicate_positions.append(position)
                 open_count += 1
                 current_capital += float(position.get("totalCapital") or 0)
                 summary["openedCount"] += 1
+                execution_type = "one_sided_recovery_open" if self._is_one_sided_recovery(position) else "open"
                 summary["executions"].append(
                     {
-                        "type": "open",
+                        "type": execution_type,
                         "pairId": pair_id,
                         "positionId": position["id"],
                         "contracts": position.get("contracts"),
                         "requestedContracts": position.get("requestedContracts", position.get("contracts")),
                         "remainingContracts": position.get("remainingContracts", 0),
+                        **({"missingVenue": position.get("missingVenue")} if self._is_one_sided_recovery(position) else {}),
                     }
                 )
                 store.set_state("bot_consecutive_failures", 0)
@@ -425,6 +506,181 @@ class BotController:
                     self._record_recoverable_open_miss(summary, pair_id, exc)
                     continue
                 await self._record_error(settings, summary, "trade_open_failed", str(exc), {"pairId": pair_id})
+
+    async def _evaluate_recoveries(
+        self,
+        settings: dict[str, Any],
+        summary: dict[str, Any],
+        open_positions: list[dict[str, Any]],
+        poly_by_id: dict[str, dict[str, Any]],
+        kalshi_by_id: dict[str, dict[str, Any]],
+        allow_execute: bool,
+    ) -> None:
+        for position in open_positions:
+            if not self._is_one_sided_recovery(position):
+                continue
+            position_id = position.get("id", "")
+            poly = poly_by_id.get(position.get("polyId"))
+            kalshi = kalshi_by_id.get(position.get("kalshiId"))
+            stop_eval = self._recovery_stop_eval(position, poly, kalshi)
+            if stop_eval.get("stop"):
+                if allow_execute:
+                    if stop_eval.get("settlementTerminal"):
+                        saved = self._mark_one_sided_terminal(position, stop_eval)
+                    else:
+                        saved = self._mark_one_sided_recovery_stopped(position, stop_eval)
+                    summary["executions"].append(
+                        {
+                            "type": "one_sided_recovery_stopped",
+                            "positionId": saved["id"],
+                            "pairId": saved.get("pairId") or self._position_pair_id(saved),
+                            "missingVenue": saved.get("missingVenue"),
+                            "reason": stop_eval.get("reason"),
+                        }
+                    )
+                else:
+                    self._reject(
+                        summary,
+                        position_id,
+                        "recovery_counterpart_terminal",
+                        "Missing counterpart is no longer tradeable; recovery would stop",
+                        stop_eval,
+                    )
+                continue
+            if not poly or not kalshi:
+                self._reject(summary, position_id, "missing_recovery_market", "Recovery market data unavailable")
+                continue
+
+            recovery_eval = self._counterpart_recovery_eval(settings, position, poly, kalshi)
+            if not recovery_eval.get("ok"):
+                self._reject(
+                    summary,
+                    position_id,
+                    recovery_eval["code"],
+                    recovery_eval["message"],
+                    recovery_eval.get("data", {}),
+                )
+                continue
+
+            summary["eligible"].append(
+                {
+                    "type": "counterpart_fill",
+                    "positionId": position_id,
+                    "pairId": position.get("pairId") or self._position_pair_id(position),
+                    "missingVenue": position.get("missingVenue"),
+                    "contracts": position.get("contracts"),
+                    "netEdgePct": recovery_eval["trade"]["netEdge"] * 100,
+                    "grossEdgePct": recovery_eval["trade"]["grossEdge"] * 100,
+                }
+            )
+            summary["eligibleCount"] += 1
+            if not allow_execute:
+                continue
+
+            try:
+                completed = await self._fill_missing_counterpart(settings, position, poly, kalshi, recovery_eval)
+                summary["openedCount"] += 1
+                summary["executions"].append(
+                    {
+                        "type": "counterpart_fill",
+                        "positionId": completed["id"],
+                        "pairId": completed.get("pairId") or self._position_pair_id(completed),
+                        "contracts": completed.get("contracts"),
+                        "missingVenue": position.get("missingVenue"),
+                    }
+                )
+                store.set_state("bot_consecutive_failures", 0)
+            except Exception as exc:
+                self._record_recoverable_counterpart_miss(summary, position_id, exc)
+
+    async def _evaluate_analog_recoveries(
+        self,
+        settings: dict[str, Any],
+        summary: dict[str, Any],
+        pairs: list[dict[str, Any]],
+        open_positions: list[dict[str, Any]],
+        poly_by_id: dict[str, dict[str, Any]],
+        kalshi_by_id: dict[str, dict[str, Any]],
+        allow_execute: bool,
+    ) -> None:
+        if not settings.get("open_enabled", True):
+            return
+
+        for position in open_positions:
+            if not self._is_analog_recovery_candidate(position):
+                continue
+            candidates: list[dict[str, Any]] = []
+            for pair in pairs:
+                poly = poly_by_id.get(pair.get("polyId"))
+                kalshi = kalshi_by_id.get(pair.get("kalshiId"))
+                if not poly or not kalshi:
+                    continue
+                if self._analog_pair_already_open(position, pair, open_positions):
+                    continue
+                analog_position = self._analog_recovery_position(position, pair, poly, kalshi)
+                if not analog_position:
+                    continue
+                recovery_eval = self._counterpart_recovery_eval(settings, analog_position, poly, kalshi)
+                if not recovery_eval.get("ok"):
+                    continue
+                candidates.append(
+                    {
+                        "pair": pair,
+                        "position": analog_position,
+                        "poly": poly,
+                        "kalshi": kalshi,
+                        "recovery": recovery_eval,
+                        "netEdge": float(recovery_eval["trade"]["netEdge"]),
+                    }
+                )
+
+            if not candidates:
+                continue
+
+            candidates.sort(key=lambda item: item["netEdge"], reverse=True)
+            best = candidates[0]
+            analog_position = best["position"]
+            recovery_eval = best["recovery"]
+            summary["eligible"].append(
+                {
+                    "type": "analog_counterpart_fill",
+                    "positionId": position.get("id"),
+                    "fromPairId": position.get("pairId") or self._position_pair_id(position),
+                    "pairId": best["pair"].get("id"),
+                    "missingVenue": position.get("missingVenue"),
+                    "contracts": analog_position.get("contracts"),
+                    "netEdgePct": recovery_eval["trade"]["netEdge"] * 100,
+                    "grossEdgePct": recovery_eval["trade"]["grossEdge"] * 100,
+                }
+            )
+            summary["eligibleCount"] += 1
+
+            if not allow_execute:
+                continue
+
+            try:
+                completed = await self._fill_missing_counterpart(
+                    settings,
+                    analog_position,
+                    best["poly"],
+                    best["kalshi"],
+                    recovery_eval,
+                )
+                summary["openedCount"] += 1
+                summary["executions"].append(
+                    {
+                        "type": "analog_counterpart_fill",
+                        "positionId": completed["id"],
+                        "fromPairId": position.get("pairId") or self._position_pair_id(position),
+                        "pairId": completed.get("pairId") or self._position_pair_id(completed),
+                        "contracts": completed.get("contracts"),
+                        "missingVenue": position.get("missingVenue"),
+                    }
+                )
+                open_positions.append(completed)
+                store.set_state("bot_consecutive_failures", 0)
+            except Exception as exc:
+                self._record_recoverable_counterpart_miss(summary, str(position.get("id") or ""), exc)
 
     async def _evaluate_closes(
         self,
@@ -435,14 +691,15 @@ class BotController:
         kalshi_by_id: dict[str, dict[str, Any]],
         allow_execute: bool,
     ) -> None:
-        if not settings.get("close_enabled", True):
-            return
-
         for position in open_positions:
+            if self._is_unpaired_one_sided(position):
+                continue
             poly = poly_by_id.get(position.get("polyId"))
             kalshi = kalshi_by_id.get(position.get("kalshiId"))
             if not poly or not kalshi:
                 self._reject(summary, position.get("id", ""), "missing_position_market", "Position live data unavailable")
+                continue
+            if not settings.get("close_enabled", True):
                 continue
             close_eval = self._close_reason(settings, position, poly, kalshi)
             if not close_eval:
@@ -465,6 +722,9 @@ class BotController:
                 summary["executions"].append({"type": "close", "positionId": closed["id"], "reason": close_eval["reason"]})
                 store.set_state("bot_consecutive_failures", 0)
             except Exception as exc:
+                if self._is_recoverable_close_miss(exc):
+                    self._record_recoverable_close_miss(summary, position.get("id", ""), exc)
+                    continue
                 await self._record_error(
                     settings,
                     summary,
@@ -473,10 +733,159 @@ class BotController:
                     {"positionId": position.get("id")},
                 )
 
-    def _blocks_new_open(self, settings: dict[str, Any], position: dict[str, Any]) -> bool:
+    def _blocks_duplicate_pair_open(self, settings: dict[str, Any], position: dict[str, Any]) -> bool:
         if settings.get("mode") == "on" and position.get("executionMode") == "paper":
             return False
         return True
+
+    def _counts_toward_capital_limit(self, settings: dict[str, Any], position: dict[str, Any]) -> bool:
+        if settings.get("mode") == "on" and position.get("executionMode") == "paper":
+            return False
+        return position.get("status") == "open"
+
+    def _counts_toward_open_position_limit(self, settings: dict[str, Any], position: dict[str, Any]) -> bool:
+        if not self._counts_toward_capital_limit(settings, position):
+            return False
+        return not self._is_unpaired_one_sided(position)
+
+    def _execution_health(self, settings: dict[str, Any]) -> dict[str, Any]:
+        mode_blockers: list[str] = []
+        open_blockers: list[str] = []
+        warnings: list[str] = []
+        open_live = [
+            position
+            for position in store.list_positions("open")
+            if position.get("executionMode") == "live"
+        ]
+        one_sided = [
+            position
+            for position in open_live
+            if position.get("recoveryState") in {"one_sided", "recovery_stopped", "terminal_one_sided"}
+        ]
+        if one_sided:
+            one_sided_message = (
+                f"{len(one_sided)} one-sided live position(s) require recovery, settlement, or manual intervention"
+            )
+            warnings.append(one_sided_message)
+            if settings.get("block_live_trading_on_one_sided", True):
+                open_blockers.append(one_sided_message)
+
+        critical = self._latest_critical_execution_failure()
+        smoke = store.get_state("live_execution_smoke", {}) or {}
+        smoke_passed_at = str(smoke.get("passedAt") or "")
+        if settings.get("require_execution_smoke_test", True):
+            if critical and not self._first_timestamp_after_second(smoke_passed_at, critical.get("createdAt")):
+                mode_blockers.append(f"critical execution failure after last smoke test: {critical.get('message')}")
+            elif not smoke_passed_at:
+                mode_blockers.append("live execution smoke test has not been marked passed")
+
+        blockers = mode_blockers + open_blockers
+
+        return {
+            "canEnterLiveMode": not mode_blockers,
+            "canOpenLiveTrades": not blockers,
+            "blockers": blockers,
+            "modeBlockers": mode_blockers,
+            "openBlockers": open_blockers,
+            "warnings": warnings,
+            "openLivePositions": len(open_live),
+            "oneSidedLivePositions": len(one_sided),
+            "lastCriticalFailure": critical,
+            "smokeTest": smoke,
+        }
+
+    def _latest_critical_execution_failure(self) -> dict[str, Any] | None:
+        critical_events = {
+            "trade_open_failed",
+            "trade_close_failed",
+            "trade_open_orphaned",
+            "trade_close_execution_miss",
+            "counterpart_fill_miss",
+        }
+        critical_markers = (
+            "invalid order version",
+            "after polymarket fill",
+            "after kalshi fill",
+            "unwind",
+            "concurrent open failed",
+            "concurrent close failed",
+        )
+        for log in store.list_logs(limit=300):
+            if log.get("eventType") not in critical_events:
+                continue
+            message = str(log.get("message") or "").lower()
+            data = str(log.get("data") or "").lower()
+            if any(marker in message or marker in data for marker in critical_markers):
+                failure = {
+                    "createdAt": log.get("createdAt"),
+                    "eventType": log.get("eventType"),
+                    "message": log.get("message"),
+                    "data": log.get("data"),
+                }
+                if self._critical_failure_resolution(failure):
+                    continue
+                return failure
+        return None
+
+    def _critical_failure_resolution(self, failure: dict[str, Any]) -> dict[str, Any] | None:
+        data = failure.get("data") if isinstance(failure.get("data"), dict) else {}
+        position_id = str(data.get("positionId") or "")
+        if not position_id:
+            return None
+
+        position = store.get_position(position_id)
+        if not position:
+            return {"reason": "position_not_found", "positionId": position_id}
+
+        event_type = str(failure.get("eventType") or "")
+        status = str(position.get("status") or "")
+        recovery_state = str(position.get("recoveryState") or "")
+        if status == "closed":
+            return {
+                "reason": "position_closed",
+                "positionId": position_id,
+                "closedAt": position.get("closedAt"),
+                "closeReason": position.get("closeReason"),
+            }
+
+        if event_type in {"trade_open_orphaned", "counterpart_fill_miss"} and recovery_state in {
+            "one_sided",
+            "recovery_stopped",
+            "terminal_one_sided",
+        }:
+            return {
+                "reason": "tracked_one_sided_exposure",
+                "positionId": position_id,
+                "recoveryState": recovery_state,
+            }
+
+        if event_type in {"trade_open_orphaned", "counterpart_fill_miss"} and recovery_state not in {
+            "one_sided",
+            "recovery_stopped",
+            "terminal_one_sided",
+        }:
+            return {
+                "reason": "orphan_recovered",
+                "positionId": position_id,
+                "recoveryState": recovery_state,
+            }
+
+        return None
+
+    @staticmethod
+    def _first_timestamp_after_second(first: str | None, second: str | None) -> bool:
+        if not first or not second:
+            return False
+        try:
+            first_dt = datetime.fromisoformat(first.replace("Z", "+00:00"))
+            second_dt = datetime.fromisoformat(second.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if first_dt.tzinfo is None:
+            first_dt = first_dt.replace(tzinfo=timezone.utc)
+        if second_dt.tzinfo is None:
+            second_dt = second_dt.replace(tzinfo=timezone.utc)
+        return first_dt > second_dt
 
     async def _open_position(
         self,
@@ -494,6 +903,9 @@ class BotController:
                 raise RuntimeError(f"Pair already has a live open position or in-flight open claim ({claim_reason})")
             try:
                 live_trade, open_meta = await self._execute_live_open_with_follow_up(settings, pair, poly, kalshi, trade)
+            except OneSidedOpenError as exc:
+                position = self._record_one_sided_position(settings, pair, poly, kalshi, trade, exc)
+                return position
             except Exception:
                 store.release_live_pair_claim(pair["polyId"], pair["kalshiId"], claim_owner)
                 raise
@@ -533,6 +945,108 @@ class BotController:
         )
         return position
 
+    def _record_one_sided_position(
+        self,
+        settings: dict[str, Any],
+        pair: dict[str, Any],
+        poly: dict[str, Any],
+        kalshi: dict[str, Any],
+        trade: dict[str, Any],
+        exc: OneSidedOpenError,
+    ) -> dict[str, Any]:
+        filled = exc.filled_leg
+        missing = exc.missing_leg
+        filled_venue = str(filled.get("venue") or "")
+        missing_venue = str(missing.get("venue") or "")
+        contracts = math.floor(float(filled.get("contracts") or trade.get("contracts") or 0))
+        poly_price = float(filled.get("price") or 0) if filled_venue == "polymarket" else 0.0
+        kalshi_price = float(filled.get("price") or 0) if filled_venue == "kalshi" else 0.0
+        poly_fees_paid = (
+            contracts * poly_fee_per_contract(poly_price, float(settings["poly_fee"]), poly)
+            if filled_venue == "polymarket"
+            else 0.0
+        )
+        kalshi_fees_paid = (
+            contracts * kalshi_fee(kalshi_price, float(settings["kalshi_fee"]))
+            if filled_venue == "kalshi"
+            else 0.0
+        )
+        poly_capital = contracts * poly_price + poly_fees_paid if filled_venue == "polymarket" else 0.0
+        kalshi_capital = contracts * kalshi_price + kalshi_fees_paid if filled_venue == "kalshi" else 0.0
+        total_capital = poly_capital + kalshi_capital
+        now = utc_now()
+        position = {
+            "polyId": pair["polyId"],
+            "polyTitle": pair["polyTitle"],
+            "polyEndDate": poly.get("end_date") or "",
+            "kalshiId": pair["kalshiId"],
+            "kalshiTitle": pair["kalshiTitle"],
+            "kalshiEndDate": kalshi.get("end_date") or "",
+            "direction": trade["direction"],
+            "yesMapping": trade.get("yesMapping") or pair.get("yesMapping") or "kalshi_yes",
+            "polyAction": trade["polyAction"],
+            "kalshiAction": trade["kalshiAction"],
+            "polyEntryAsk": poly_price,
+            "kalshiEntryAsk": kalshi_price,
+            "contracts": float(contracts),
+            "polyCapital": poly_capital,
+            "kalshiCapital": kalshi_capital,
+            "totalCapital": total_capital,
+            "polyFeesPaid": poly_fees_paid,
+            "kalshiFeesPaid": kalshi_fees_paid,
+            "totalFeesPaid": poly_fees_paid + kalshi_fees_paid,
+            "lockedProfit": 0.0,
+            "lockedProfitPct": 0.0,
+            "source": "bot",
+            "executionMode": "live",
+            "status": "open",
+            "pairId": pair.get("id") or f"{pair['polyId']}::{pair['kalshiId']}",
+            "recoveryState": "one_sided",
+            "filledVenue": filled_venue,
+            "missingVenue": missing_venue,
+            "orphanOpenedAt": now,
+            "recoveryAttempts": 0,
+            "requestedContracts": float(contracts),
+            "remainingContracts": float(contracts),
+            "partialOpen": True,
+            "followUpStatus": "one_sided_recovery",
+            "lastRecoveryError": str(exc),
+            "orphanError": exc.to_dict(),
+            "openChunks": [
+                {
+                    "attempt": 1,
+                    "type": "one_sided",
+                    "filledVenue": filled_venue,
+                    "missingVenue": missing_venue,
+                    "contracts": float(contracts),
+                    "polyPrice": poly_price,
+                    "kalshiPrice": kalshi_price,
+                    "filledLeg": filled,
+                    "missingLeg": missing,
+                    "unwind": exc.unwind,
+                }
+            ],
+        }
+        saved = store.upsert_position(position)
+        store.log(
+            "warning",
+            "trade_open_orphaned",
+            (
+                f"Recorded one-sided bot fill: {pair['polyTitle']} / {pair['kalshiTitle']}. "
+                f"Missing {self._venue_label(missing_venue)} counterpart will be retried on future scans."
+            ),
+            {
+                "positionId": saved["id"],
+                "pairId": saved.get("pairId"),
+                "filledVenue": filled_venue,
+                "missingVenue": missing_venue,
+                "contracts": saved.get("contracts"),
+                "error": str(exc),
+            },
+        )
+        self._balance_cache = None
+        return saved
+
     async def _execute_live_open_with_follow_up(
         self,
         settings: dict[str, Any],
@@ -544,6 +1058,12 @@ class BotController:
         requested_contracts = math.floor(float(trade["contracts"]))
         if requested_contracts < 1:
             raise RuntimeError("Live open size rounds below 1 contract")
+        initial_min_poly_contracts = int(min_poly_market_buy_contracts(Decimal(str(trade["polyAsk"]))))
+        if requested_contracts < initial_min_poly_contracts:
+            raise RuntimeError(
+                "Live open size is below the Polymarket $1 market-buy minimum "
+                f"({requested_contracts} contracts, needs {initial_min_poly_contracts})"
+            )
 
         remaining_contracts = requested_contracts
         chunks: list[dict[str, Any]] = []
@@ -567,23 +1087,36 @@ class BotController:
                     follow_up_status = "skipped: near_expiry"
                     break
 
+            poly_ask = side_ask(current_poly, trade["polyAction"])
+            kalshi_ask = side_ask(current_kalshi, trade["kalshiAction"])
+            min_poly_contracts = int(min_poly_market_buy_contracts(Decimal(str(poly_ask))))
+            if remaining_contracts < min_poly_contracts:
+                if not chunks:
+                    raise RuntimeError(
+                        "Live open size is below the Polymarket $1 market-buy minimum "
+                        f"({remaining_contracts} contracts, needs {min_poly_contracts})"
+                    )
+                follow_up_status = (
+                    "skipped: remaining below Polymarket $1 minimum "
+                    f"({remaining_contracts} < {min_poly_contracts})"
+                )
+                break
+
             attempt_trade = calc_trade_for_contracts(
                 trade["direction"],
-                side_ask(current_poly, trade["polyAction"]),
-                side_ask(current_kalshi, trade["kalshiAction"]),
+                poly_ask,
+                kalshi_ask,
                 remaining_contracts,
                 float(settings["poly_fee"]),
                 float(settings["kalshi_fee"]),
+                pair.get("yesMapping"),
+                poly_market=current_poly,
             )
             if not attempt_trade:
                 follow_up_status = "skipped: missing_prices"
                 break
             if float(attempt_trade["netEdge"]) < float(settings["min_net_edge"]):
                 follow_up_status = "skipped: edge_below_threshold"
-                break
-            min_contracts = math.ceil(1.0 / float(attempt_trade["polyAsk"]))
-            if remaining_contracts < min_contracts:
-                follow_up_status = "skipped: remaining_below_polymarket_minimum"
                 break
             if attempt > 1:
                 balances_ok, balance_reason = await self._fresh_balances_cover_trade(attempt_trade)
@@ -608,8 +1141,19 @@ class BotController:
                         max_leg_slippage=Decimal(str(settings.get("max_leg_slippage") or 0.01)),
                         liquidity_buffer=BOT_OPEN_LIQUIDITY_BUFFER,
                         allow_shrink=True,
+                        poly_fee=Decimal(str(settings.get("poly_fee") or 0)),
+                        kalshi_fee=Decimal(str(settings.get("kalshi_fee") or 0)),
+                        min_net_edge=Decimal(str(settings.get("min_net_edge") or 0)),
+                        skip_liquidity_guard=True,
+                        allow_edge_aware_caps=True,
                     )
                 )
+            except OneSidedOpenError as exc:
+                if not chunks:
+                    raise
+                orphan = self._record_one_sided_position(settings, pair, current_poly, current_kalshi, attempt_trade, exc)
+                follow_up_status = f"one_sided_recovery: {orphan['id']}"
+                break
             except Exception as exc:
                 if not chunks:
                     raise
@@ -636,6 +1180,8 @@ class BotController:
                 filled_contracts,
                 float(settings["poly_fee"]),
                 float(settings["kalshi_fee"]),
+                pair.get("yesMapping"),
+                poly_market=current_poly,
             )
             if not filled_trade:
                 if not chunks:
@@ -656,6 +1202,7 @@ class BotController:
                     "grossSpend": result.get("gross_spend"),
                     "shrinkApplied": bool(result.get("shrink_applied")),
                     "liquidityGuard": result.get("liquidity_guard", {}),
+                    "timing": result.get("timing", {}),
                 }
             )
             self._balance_cache = None
@@ -686,14 +1233,59 @@ class BotController:
             follow_up_status = "completed"
         if partial_open and follow_up_status in {"not_needed", "pending"}:
             follow_up_status = "partial_remaining"
+        open_latency = self._summarize_open_latency(chunk_meta)
+        if open_latency:
+            store.log(
+                "info",
+                "trade_open_latency",
+                (
+                    f"Live open latency: {open_latency['totalMs']:.1f} ms total "
+                    f"(poly {open_latency['polyOrderMs']:.1f} ms, kalshi {open_latency['kalshiOrderMs']:.1f} ms)"
+                ),
+                {"pairId": pair["id"], **open_latency},
+            )
         return aggregate, {
             "requestedContracts": requested_contracts,
             "remainingContracts": max(0, requested_contracts - int(round(float(aggregate["contracts"])))),
             "partialOpen": partial_open,
             "followUpStatus": follow_up_status,
             "openChunks": chunk_meta,
+            "openLatency": open_latency,
             "openNetEdgePct": aggregate["netEdge"] * 100,
             "openGrossEdgePct": aggregate["grossEdge"] * 100,
+        }
+
+    @staticmethod
+    def _summarize_open_latency(chunks: list[dict[str, Any]]) -> dict[str, Any]:
+        timings = [chunk.get("timing") for chunk in chunks if isinstance(chunk.get("timing"), dict)]
+        if not timings:
+            return {}
+
+        def total(key: str) -> float:
+            values: list[float] = []
+            for timing in timings:
+                try:
+                    values.append(float(timing.get(key) or 0))
+                except (TypeError, ValueError):
+                    continue
+            return round(sum(values), 3)
+
+        last = timings[-1]
+        return {
+            "chunks": len(timings),
+            "totalMs": total("totalMs"),
+            "freshMarketFetchMs": total("freshMarketFetchMs"),
+            "liquidityGuardMs": total("liquidityGuardMs"),
+            "edgeAwareCapsMs": total("edgeAwareCapsMs"),
+            "executeOpenMs": total("executeOpenMs"),
+            "syncTotalMs": total("syncTotalMs"),
+            "preSubmitValidationMs": total("preSubmitValidationMs"),
+            "polyOrderMs": total("polyOrderMs"),
+            "kalshiOrderMs": total("kalshiOrderMs"),
+            "retryMs": total("retryMs"),
+            "retried": any(bool(timing.get("retried")) for timing in timings),
+            "executionStrategy": str(last.get("executionStrategy") or ""),
+            "firstVenue": str(last.get("firstVenue") or ""),
         }
 
     async def _fresh_open_markets(self, pair: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -719,6 +1311,348 @@ class BotController:
         if not self._balances_cover(balances, trade):
             return False, "insufficient_balance"
         return True, "ok"
+
+    async def _fresh_balance_covers_counterpart(
+        self,
+        missing_venue: str,
+        spend: float,
+    ) -> tuple[bool, str]:
+        try:
+            if missing_venue == "polymarket":
+                balance = await poly_data.fetch_balance()
+            else:
+                balance = await kalshi_data.fetch_balance()
+        except Exception as exc:
+            return False, f"balance_check_failed ({exc})"
+        if balance.get("error"):
+            return False, "balance_check_failed"
+        available = float(balance.get("available") or 0)
+        if available < spend:
+            return False, "insufficient_balance"
+        return True, "ok"
+
+    def _counterpart_recovery_eval(
+        self,
+        settings: dict[str, Any],
+        position: dict[str, Any],
+        poly: dict[str, Any],
+        kalshi: dict[str, Any],
+    ) -> dict[str, Any]:
+        missing_venue = str(position.get("missingVenue") or "")
+        contracts = math.floor(float(position.get("contracts") or 0))
+        if missing_venue not in {"polymarket", "kalshi"}:
+            return {"ok": False, "code": "recovery_missing_venue_unknown", "message": "Recovery position has no missing venue"}
+        if contracts < 1:
+            return {"ok": False, "code": "recovery_size_below_one", "message": "Recovery position rounds below 1 contract"}
+
+        poly_price = float(position.get("polyEntryAsk") or 0)
+        kalshi_price = float(position.get("kalshiEntryAsk") or 0)
+        if missing_venue == "polymarket":
+            poly_price = side_ask(poly, position.get("polyAction", "YES"))
+            if poly_price <= 0:
+                return {"ok": False, "code": "recovery_missing_price", "message": "Polymarket counterpart ask is unavailable"}
+            min_poly_contracts = int(min_poly_market_buy_contracts(Decimal(str(poly_price))))
+            if contracts < min_poly_contracts:
+                return {
+                    "ok": False,
+                    "code": "recovery_below_polymarket_minimum",
+                    "message": (
+                        "Polymarket counterpart is below the $1 market-buy minimum "
+                        f"({contracts} contracts, needs {min_poly_contracts})"
+                    ),
+                    "data": {
+                        "contracts": contracts,
+                        "minContracts": min_poly_contracts,
+                        "polyAsk": poly_price,
+                    },
+                }
+        else:
+            kalshi_price = side_ask(kalshi, position.get("kalshiAction", "YES"))
+            if kalshi_price <= 0:
+                return {"ok": False, "code": "recovery_missing_price", "message": "Kalshi counterpart ask is unavailable"}
+
+        trade = calc_trade_for_contracts(
+            position.get("direction", "A"),
+            poly_price,
+            kalshi_price,
+            contracts,
+            float(settings["poly_fee"]),
+            float(settings["kalshi_fee"]),
+            position.get("yesMapping"),
+            poly_market=poly,
+        )
+        if not trade:
+            return {"ok": False, "code": "recovery_trade_calc_failed", "message": "Could not calculate recovered pair"}
+        if float(trade["netEdge"]) < float(settings["min_net_edge"]):
+            return {
+                "ok": False,
+                "code": "recovery_edge_below_threshold",
+                "message": f"Recovered net edge {trade['netEdge'] * 100:.2f}% is below threshold",
+                "data": {"netEdge": trade["netEdge"], "grossEdge": trade["grossEdge"]},
+            }
+        missing_spend = float(trade["polySpend"] if missing_venue == "polymarket" else trade["kalshiSpend"])
+        return {
+            "ok": True,
+            "trade": trade,
+            "missingSpend": missing_spend,
+            "maxPolyPrice": poly_price,
+            "maxKalshiPrice": kalshi_price,
+        }
+
+    def _recovery_stop_eval(
+        self,
+        position: dict[str, Any],
+        poly: dict[str, Any] | None,
+        kalshi: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        missing_venue = str(position.get("missingVenue") or "")
+        if missing_venue not in {"polymarket", "kalshi"}:
+            return {"stop": False}
+
+        missing_market = poly if missing_venue == "polymarket" else kalshi
+        filled_venue = "kalshi" if missing_venue == "polymarket" else "polymarket"
+        filled_market = kalshi if filled_venue == "kalshi" else poly
+        missing_end = self._venue_end_date(position, missing_market, missing_venue)
+        filled_end = self._venue_end_date(position, filled_market, filled_venue)
+        resolution_signal = self._market_resolution_signal(missing_market)
+        trade_closed_signal = resolution_signal or self._market_trade_closed_signal(missing_market, missing_end)
+        if not trade_closed_signal:
+            return {"stop": False}
+
+        return {
+            "stop": True,
+            "settlementTerminal": bool(resolution_signal),
+            "reason": trade_closed_signal["reason"],
+            "missingVenue": missing_venue,
+            "filledVenue": filled_venue,
+            "missingStatus": self._market_status(missing_market),
+            "filledStatus": self._market_status(filled_market),
+            "missingResult": self._market_result(missing_market),
+            "filledResult": self._market_result(filled_market),
+            "missingEndDate": missing_end,
+            "filledEndDate": filled_end,
+            "fullResolutionDate": self._latest_date(missing_end, filled_end),
+        }
+
+    def _mark_one_sided_recovery_stopped(self, position: dict[str, Any], stop_eval: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now()
+        updated = dict(position)
+        unresolved_contracts = float(updated.get("remainingContracts") or updated.get("contracts") or 0)
+        updated.update(
+            {
+                "recoveryState": "recovery_stopped",
+                "recoveryStoppedAt": now,
+                "recoveryStopReason": stop_eval.get("reason") or "missing_counterpart_not_tradeable",
+                "terminalMissingVenue": stop_eval.get("missingVenue"),
+                "terminalFilledVenue": stop_eval.get("filledVenue"),
+                "terminalMissingStatus": stop_eval.get("missingStatus"),
+                "terminalFilledStatus": stop_eval.get("filledStatus"),
+                "terminalMissingResult": stop_eval.get("missingResult"),
+                "terminalFilledResult": stop_eval.get("filledResult"),
+                "terminalMissingEndDate": stop_eval.get("missingEndDate"),
+                "terminalFilledEndDate": stop_eval.get("filledEndDate"),
+                "terminalFullResolutionDate": stop_eval.get("fullResolutionDate"),
+                "unrecoverableContracts": unresolved_contracts,
+                "remainingContracts": 0,
+                "partialOpen": True,
+                "followUpStatus": "one_sided_recovery_stopped",
+            }
+        )
+        saved = store.upsert_position(updated)
+        store.log(
+            "warning",
+            "one_sided_recovery_stopped",
+            "One-sided recovery stopped because the missing counterpart is no longer tradeable",
+            {
+                "positionId": saved["id"],
+                "pairId": saved.get("pairId") or self._position_pair_id(saved),
+                "missingVenue": stop_eval.get("missingVenue"),
+                "reason": stop_eval.get("reason"),
+                "missingStatus": stop_eval.get("missingStatus"),
+                "missingResult": stop_eval.get("missingResult"),
+                "filledStatus": stop_eval.get("filledStatus"),
+                "filledResult": stop_eval.get("filledResult"),
+                "fullResolutionDate": stop_eval.get("fullResolutionDate"),
+            },
+        )
+        return saved
+
+    def _mark_one_sided_terminal(self, position: dict[str, Any], terminal_eval: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now()
+        updated = dict(position)
+        unresolved_contracts = float(updated.get("remainingContracts") or updated.get("contracts") or 0)
+        updated.update(
+            {
+                "recoveryState": "terminal_one_sided",
+                "recoveryStoppedAt": now,
+                "recoveryStopReason": terminal_eval.get("reason") or "missing_counterpart_terminal",
+                "terminalMissingVenue": terminal_eval.get("missingVenue"),
+                "terminalFilledVenue": terminal_eval.get("filledVenue"),
+                "terminalMissingStatus": terminal_eval.get("missingStatus"),
+                "terminalFilledStatus": terminal_eval.get("filledStatus"),
+                "terminalMissingResult": terminal_eval.get("missingResult"),
+                "terminalFilledResult": terminal_eval.get("filledResult"),
+                "terminalMissingEndDate": terminal_eval.get("missingEndDate"),
+                "terminalFilledEndDate": terminal_eval.get("filledEndDate"),
+                "terminalFullResolutionDate": terminal_eval.get("fullResolutionDate"),
+                "unrecoverableContracts": unresolved_contracts,
+                "remainingContracts": 0,
+                "partialOpen": True,
+                "followUpStatus": "terminal_one_sided_settling",
+            }
+        )
+        saved = store.upsert_position(updated)
+        store.log(
+            "warning",
+            "one_sided_recovery_stopped",
+            "One-sided recovery stopped because the missing counterpart is no longer tradeable",
+            {
+                "positionId": saved["id"],
+                "pairId": saved.get("pairId") or self._position_pair_id(saved),
+                "missingVenue": terminal_eval.get("missingVenue"),
+                "reason": terminal_eval.get("reason"),
+                "missingStatus": terminal_eval.get("missingStatus"),
+                "missingResult": terminal_eval.get("missingResult"),
+                "filledStatus": terminal_eval.get("filledStatus"),
+                "filledResult": terminal_eval.get("filledResult"),
+                "fullResolutionDate": terminal_eval.get("fullResolutionDate"),
+            },
+        )
+        return saved
+
+    async def _fill_missing_counterpart(
+        self,
+        settings: dict[str, Any],
+        position: dict[str, Any],
+        poly: dict[str, Any],
+        kalshi: dict[str, Any],
+        recovery_eval: dict[str, Any],
+    ) -> dict[str, Any]:
+        missing_venue = str(position.get("missingVenue") or "")
+        if settings.get("mode") == "on":
+            balances_ok, balance_reason = await self._fresh_balance_covers_counterpart(
+                missing_venue,
+                float(recovery_eval["missingSpend"]),
+            )
+            if not balances_ok:
+                raise RuntimeError(balance_reason)
+
+            result = await execute_counterpart_fill(
+                CounterpartFillRequest(
+                    poly_id=position["polyId"],
+                    kalshi_id=position["kalshiId"],
+                    poly_action=position["polyAction"],
+                    kalshi_action=position["kalshiAction"],
+                    missing_venue=missing_venue,
+                    contracts=Decimal(str(position["contracts"])),
+                    max_poly_price=Decimal(str(recovery_eval["maxPolyPrice"])),
+                    max_kalshi_price=Decimal(str(recovery_eval["maxKalshiPrice"])),
+                    market_data_max_age_ms=int(settings.get("market_data_max_age_ms") or 1000),
+                )
+            )
+        else:
+            result = {"status": "paper_counterpart_filled", "contracts": str(position.get("contracts") or 0)}
+
+        trade = recovery_eval["trade"]
+        if missing_venue == "polymarket":
+            poly_price = float(result.get("poly", {}).get("price") or trade["polyAsk"])
+            kalshi_price = float(position.get("kalshiEntryAsk") or trade["kalshiAsk"])
+        else:
+            poly_price = float(position.get("polyEntryAsk") or trade["polyAsk"])
+            kalshi_price = float(result.get("kalshi", {}).get("price") or trade["kalshiAsk"])
+
+        completed_trade = calc_trade_for_contracts(
+            position.get("direction", "A"),
+            poly_price,
+            kalshi_price,
+            float(position.get("contracts") or 0),
+            float(settings["poly_fee"]),
+            float(settings["kalshi_fee"]),
+            position.get("yesMapping"),
+            poly_market=poly,
+        )
+        if not completed_trade:
+            raise RuntimeError("Counterpart fill succeeded but recovered accounting failed")
+
+        pair = self._pair_from_position(position)
+        completed = position_from_trade(pair, poly, kalshi, completed_trade, source="bot", execution_mode="live")
+        attempts = int(position.get("recoveryAttempts") or 0) + 1
+        now = utc_now()
+        completed.update(
+            {
+                "id": position["id"],
+                "addedAt": position.get("addedAt") or now,
+                "status": "open",
+                "pairId": position.get("pairId") or self._position_pair_id(position),
+                "recoveryState": "paired_after_recovery",
+                "recoveryCompletedAt": now,
+                "recoveryAttempts": attempts,
+                "orphanFilledVenue": position.get("filledVenue"),
+                "orphanMissingVenue": missing_venue,
+                "orphanOpenedAt": position.get("orphanOpenedAt") or position.get("addedAt"),
+                "counterpartResult": result,
+                "requestedContracts": position.get("requestedContracts", position.get("contracts")),
+                "remainingContracts": 0,
+                "partialOpen": False,
+                "followUpStatus": "recovered_one_sided",
+                "openNetEdgePct": completed_trade["netEdge"] * 100,
+                "openGrossEdgePct": completed_trade["grossEdge"] * 100,
+            }
+        )
+        if position.get("analogRecoveryFromPairId"):
+            completed.update(
+                {
+                    "analogRecoveryFromPairId": position.get("analogRecoveryFromPairId"),
+                    "analogRecoveryFromPolyId": position.get("analogRecoveryFromPolyId"),
+                    "analogRecoveryFromKalshiId": position.get("analogRecoveryFromKalshiId"),
+                    "followUpStatus": "recovered_one_sided_analog",
+                }
+            )
+        existing_chunks = list(position.get("openChunks") or [])
+        existing_chunks.append(
+            {
+                "attempt": attempts,
+                "type": "analog_counterpart_fill" if position.get("analogRecoveryFromPairId") else "counterpart_fill",
+                "missingVenue": missing_venue,
+                "contracts": completed["contracts"],
+                "polyPrice": completed["polyEntryAsk"],
+                "kalshiPrice": completed["kalshiEntryAsk"],
+                "result": result,
+            }
+        )
+        completed["openChunks"] = existing_chunks
+        saved = store.upsert_position(completed)
+        old_poly_id = str(position.get("analogRecoveryFromPolyId") or "")
+        old_kalshi_id = str(position.get("analogRecoveryFromKalshiId") or "")
+        if old_poly_id and old_kalshi_id and (
+            old_poly_id != str(saved.get("polyId") or "") or old_kalshi_id != str(saved.get("kalshiId") or "")
+        ):
+            store.release_live_pair_claim(old_poly_id, old_kalshi_id)
+        self._balance_cache = None
+        store.log(
+            "info",
+            "trade_opened",
+            f"Recovered one-sided bot position: {saved['polyTitle']} / {saved['kalshiTitle']}",
+            {
+                "positionId": saved["id"],
+                "pairId": saved.get("pairId") or self._position_pair_id(saved),
+                "analogRecoveryFromPairId": saved.get("analogRecoveryFromPairId"),
+                "missingVenue": missing_venue,
+                "contracts": saved.get("contracts"),
+                "netEdgePct": saved.get("openNetEdgePct", completed_trade["netEdge"] * 100),
+                "grossEdgePct": saved.get("openGrossEdgePct", completed_trade["grossEdge"] * 100),
+            },
+        )
+        await self._notify(
+            settings,
+            "notify_trade_opened",
+            (
+                f"Recovered one-sided position\n"
+                f"{saved['polyTitle']} / {saved['kalshiTitle']}\n"
+                f"Filled missing {self._venue_label(missing_venue)} leg | Contracts: {float(saved['contracts']):.0f}"
+            ),
+        )
+        return saved
 
     @staticmethod
     def _aggregate_open_chunks(base_trade: dict[str, Any], chunks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -854,7 +1788,13 @@ class BotController:
         ):
             return {"reason": "close_before_expiry", "unrealized": unrealized}
         if settings.get("edge_reversion_enabled") and pct >= float(settings["min_close_profit_pct"]):
-            edges = compute_edges(poly, kalshi, float(settings["poly_fee"]), float(settings["kalshi_fee"]))
+            edges = compute_edges(
+                poly,
+                kalshi,
+                float(settings["poly_fee"]),
+                float(settings["kalshi_fee"]),
+                position.get("yesMapping"),
+            )
             current = next((edge for edge in edges if edge["direction"] == position.get("direction")), None)
             if current and current["netEdge"] * 100 <= float(settings["close_edge_below_pct"]):
                 return {"reason": "edge_reversion", "unrealized": unrealized}
@@ -882,9 +1822,12 @@ class BotController:
             depth = await market_stream.analyse_depth(
                 pair["polyId"],
                 pair["kalshiId"],
-                edge_threshold=0,
+                edge_threshold=float(settings["min_net_edge"]),
                 max_leg_slippage=float(settings["max_leg_slippage"]),
                 max_bet_dollars=float(settings["fixed_trade_dollars"]),
+                poly_fee=float(settings["poly_fee"]),
+                kalshi_fee=float(settings["kalshi_fee"]),
+                yes_mapping=pair.get("yesMapping") or "kalshi_yes",
             )
         except Exception as exc:
             self._reject(summary, pair["id"], "depth_failed", f"Depth scan failed: {exc}")
@@ -894,7 +1837,7 @@ class BotController:
         ideal_bet = float(direction_depth.get("ideal_bet") or 0)
         max_shares = float(direction_depth.get("max_shares") or 0)
         buffered_contracts = math.floor(max_shares * float(BOT_OPEN_LIQUIDITY_BUFFER))
-        min_contracts = math.ceil(1.0 / float(trade["polyAsk"])) if float(trade["polyAsk"]) > 0 else math.inf
+        min_contracts = int(min_poly_market_buy_contracts(Decimal(str(trade["polyAsk"]))))
         if ideal_bet >= float(settings["fixed_trade_dollars"]):
             return {
                 "mode": "full",
@@ -936,11 +1879,30 @@ class BotController:
         try:
             poly, kalshi = await asyncio.gather(poly_data.fetch_balance(), kalshi_data.fetch_balance())
         except Exception as exc:
-            await self._record_error(settings, summary, "balance_check_failed", str(exc))
+            await self._record_error(
+                settings,
+                summary,
+                "balance_check_failed",
+                str(exc),
+                count_failure=False,
+                trip_on_api_error=False,
+                log_level="warning",
+                notify=False,
+            )
             return None
         balances = {"polymarket": poly, "kalshi": kalshi}
         if poly.get("error") or kalshi.get("error"):
-            await self._record_error(settings, summary, "balance_check_failed", "One or both balances returned errors", balances)
+            await self._record_error(
+                settings,
+                summary,
+                "balance_check_failed",
+                "One or both balances returned errors",
+                balances,
+                count_failure=False,
+                trip_on_api_error=False,
+                log_level="warning",
+                notify=False,
+            )
             return None
         if ttl > 0:
             self._balance_cache = (now, balances)
@@ -957,6 +1919,58 @@ class BotController:
             return False
         hours = hours_to_earliest_close(poly, kalshi)
         return hours is not None and hours < min_hours
+
+    def _open_pair_cooldown(self, pair_id: str) -> dict[str, Any] | None:
+        cooldowns = store.get_state(BOT_OPEN_COOLDOWNS_STATE_KEY, {}) or {}
+        if not isinstance(cooldowns, dict):
+            store.set_state(BOT_OPEN_COOLDOWNS_STATE_KEY, {})
+            return None
+
+        now = datetime.now(timezone.utc)
+        changed = False
+        active: dict[str, Any] | None = None
+        for key, raw in list(cooldowns.items()):
+            entry = raw if isinstance(raw, dict) else {"until": raw}
+            until = self._parse_state_datetime(entry.get("until"))
+            if until is None or until <= now:
+                cooldowns.pop(key, None)
+                changed = True
+                continue
+            if key == pair_id:
+                active = {**entry, "until": until.isoformat()}
+
+        if changed:
+            store.set_state(BOT_OPEN_COOLDOWNS_STATE_KEY, cooldowns)
+        return active
+
+    def _set_open_pair_cooldown(self, pair_id: str, exc: Exception) -> dict[str, Any]:
+        cooldowns = store.get_state(BOT_OPEN_COOLDOWNS_STATE_KEY, {}) or {}
+        if not isinstance(cooldowns, dict):
+            cooldowns = {}
+        now = datetime.now(timezone.utc)
+        until = now + timedelta(seconds=BOT_OPEN_MISS_COOLDOWN_SECONDS)
+        entry = {
+            "until": until.isoformat(),
+            "seconds": BOT_OPEN_MISS_COOLDOWN_SECONDS,
+            "reason": exc.__class__.__name__,
+            "message": str(exc),
+        }
+        cooldowns[pair_id] = entry
+        store.set_state(BOT_OPEN_COOLDOWNS_STATE_KEY, cooldowns)
+        return entry
+
+    @staticmethod
+    def _parse_state_datetime(value: Any) -> datetime | None:
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
 
     async def _circuit_breaker_hit(self, settings: dict[str, Any], summary: dict[str, Any]) -> bool:
         max_daily_trades = int(settings.get("max_daily_trades") or 0)
@@ -981,37 +1995,83 @@ class BotController:
         event_type: str,
         message: str,
         data: dict[str, Any] | None = None,
+        *,
+        count_failure: bool = True,
+        trip_on_api_error: bool = True,
+        log_level: str = "error",
+        notify: bool = True,
     ) -> None:
+        message = self._event_message(event_type, message, data)
         summary["errorCount"] += 1
         summary["errors"].append({"eventType": event_type, "message": message, "data": data or {}})
-        failures = int(store.get_state("bot_consecutive_failures", 0) or 0) + 1
-        store.set_state("bot_consecutive_failures", failures)
-        store.log("error", event_type, message, data or {})
-        await self._notify(settings, "notify_trade_failed", f"Bot error: {message}")
+        failures = int(store.get_state("bot_consecutive_failures", 0) or 0)
+        if count_failure:
+            failures += 1
+            store.set_state("bot_consecutive_failures", failures)
+        store.log(log_level, event_type, message, data or {})
+        if notify:
+            await self._notify(settings, "notify_trade_failed", f"Bot error: {message}")
         max_failures = int(settings.get("max_consecutive_failures") or 0)
-        if max_failures > 0 and failures >= max_failures:
+        if count_failure and max_failures > 0 and failures >= max_failures:
             await self._trip(settings, summary, "max_consecutive_failures", "Consecutive failure limit reached")
-        elif settings.get("stop_on_api_error") and event_type in {"market_fetch_failed", "balance_check_failed"}:
+        elif trip_on_api_error and settings.get("stop_on_api_error") and event_type in {"market_fetch_failed", "balance_check_failed"}:
             await self._trip(settings, summary, event_type, message)
 
     def _record_recoverable_open_miss(self, summary: dict[str, Any], pair_id: str, exc: Exception) -> None:
         message = str(exc)
+        cooldown = self._set_open_pair_cooldown(pair_id, exc)
+        timing = getattr(exc, "timing", {}) if isinstance(getattr(exc, "timing", None), dict) else {}
+        data = {"error": message, "cooldown": cooldown, **({"timing": timing} if timing else {})}
         self._reject(
             summary,
             pair_id,
             "execution_liquidity_miss",
             "Live entry was skipped because the order book moved or thinned before execution",
-            {"error": message},
+            data,
         )
         store.log(
             "warning",
             "trade_open_liquidity_miss",
             "Live entry skipped; pair remains eligible for future scans if conditions return",
-            {"pairId": pair_id, "error": message},
+            {"pairId": pair_id, **data},
+        )
+
+    def _record_recoverable_close_miss(self, summary: dict[str, Any], position_id: str, exc: Exception) -> None:
+        message = str(exc)
+        self._reject(
+            summary,
+            position_id,
+            "close_execution_miss",
+            "Live close was skipped because the exit order was rejected before any paired fill",
+            {"error": message},
+        )
+        store.log(
+            "warning",
+            "trade_close_execution_miss",
+            "Live close skipped; position remains open for future reconciliation or close attempts",
+            {"positionId": position_id, "error": message},
+        )
+
+    def _record_recoverable_counterpart_miss(self, summary: dict[str, Any], position_id: str, exc: Exception) -> None:
+        message = str(exc)
+        self._reject(
+            summary,
+            position_id,
+            "counterpart_fill_miss",
+            "Missing counterpart was not filled; recovery will keep retrying while conditions hold",
+            {"error": message},
+        )
+        store.log(
+            "warning",
+            "counterpart_fill_miss",
+            "One-sided recovery attempt missed; position remains queued for future scans",
+            {"positionId": position_id, "error": message},
         )
 
     @staticmethod
     def _is_recoverable_open_miss(exc: Exception) -> bool:
+        if isinstance(exc, RecoverableExecutionMiss):
+            return True
         message = str(exc).lower()
         if any(marker in message for marker in ("after polymarket fill", "after kalshi fill", "unwind", "concurrent open failed")):
             return False
@@ -1025,18 +2085,64 @@ class BotController:
                 "resting volume",
                 "fill_or_kill",
                 "fok",
-                "minimum market-order spend",
                 "liquidity vanished",
+                "ask moved",
                 "below the polymarket minimum",
             )
         )
 
+    @staticmethod
+    def _is_recoverable_close_miss(exc: Exception) -> bool:
+        if isinstance(exc, LiquidityMiss):
+            return True
+        message = str(exc).lower()
+        if any(marker in message for marker in ("after polymarket close fill", "after kalshi close fill", "concurrent close failed")):
+            return False
+        return any(
+            marker in message
+            for marker in (
+                "invalid_order",
+                "bid is unavailable",
+                "bid moved",
+                "resting volume",
+                "fill_or_kill",
+                "fok",
+                "could not fill",
+                "insufficient liquidity",
+                "insufficient depth",
+            )
+        )
+
     async def _trip(self, settings: dict[str, Any], summary: dict[str, Any], reason: str, message: str) -> None:
+        message = self._event_message("circuit_breaker", message, {"reason": reason})
         if settings.get("mode") != "off":
             store.set_bot_mode("off")
         summary["errors"].append({"eventType": "circuit_breaker", "message": message, "data": {"reason": reason}})
         store.log("error", "circuit_breaker", message, {"reason": reason})
         await self._notify(settings, "notify_circuit_breaker", f"Circuit breaker: {message}")
+
+    @staticmethod
+    def _exception_message(exc: Exception, fallback: str) -> str:
+        message = str(exc).strip()
+        if message:
+            return message
+        return f"{fallback} ({exc.__class__.__name__})"
+
+    @staticmethod
+    def _event_message(event_type: str, message: str, data: dict[str, Any] | None = None) -> str:
+        clean = str(message or "").strip()
+        if clean:
+            return clean
+
+        reason = str((data or {}).get("reason") or "").strip()
+        exception_type = str((data or {}).get("exceptionType") or "").strip()
+        if event_type == "market_fetch_failed":
+            suffix = f" ({exception_type})" if exception_type else ""
+            return f"Market fetch failed while refreshing live pair prices{suffix}"
+        if event_type == "circuit_breaker":
+            suffix = f": {reason.replace('_', ' ')}" if reason else ""
+            return f"Circuit breaker stopped the bot{suffix}"
+        return event_type.replace("_", " ") or "Bot error"
 
     def _reject(
         self,
@@ -1132,7 +2238,215 @@ class BotController:
         def touched(item: dict[str, Any]) -> bool:
             return str(item.get("polyId")) in changed_poly or str(item.get("kalshiId")) in changed_kalshi
 
-        return [pair for pair in pairs if touched(pair)], [pos for pos in open_positions if touched(pos)], True
+        return (
+            [pair for pair in pairs if touched(pair)],
+            BotController._scope_positions_for_market_change(open_positions, market_change),
+            True,
+        )
+
+    @staticmethod
+    def _scope_positions_for_market_change(
+        open_positions: list[dict[str, Any]],
+        market_change: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        if not market_change or market_change.get("all"):
+            return open_positions
+        changed_poly = {str(item) for item in market_change.get("polyIds", [])}
+        changed_kalshi = {str(item) for item in market_change.get("kalshiIds", [])}
+        if not changed_poly and not changed_kalshi:
+            return open_positions
+        return [
+            position
+            for position in open_positions
+            if str(position.get("polyId")) in changed_poly or str(position.get("kalshiId")) in changed_kalshi
+        ]
+
+    @staticmethod
+    def _is_one_sided_recovery(position: dict[str, Any]) -> bool:
+        return position.get("status") == "open" and position.get("recoveryState") == "one_sided"
+
+    @staticmethod
+    def _is_analog_recovery_candidate(position: dict[str, Any]) -> bool:
+        return position.get("status") == "open" and position.get("recoveryState") in {"one_sided", "recovery_stopped"}
+
+    @staticmethod
+    def _is_unpaired_one_sided(position: dict[str, Any]) -> bool:
+        return position.get("status") == "open" and position.get("recoveryState") in {
+            "one_sided",
+            "recovery_stopped",
+            "terminal_one_sided",
+        }
+
+    @staticmethod
+    def _analog_pair_already_open(
+        position: dict[str, Any],
+        pair: dict[str, Any],
+        open_positions: list[dict[str, Any]],
+    ) -> bool:
+        pair_poly = str(pair.get("polyId") or "")
+        pair_kalshi = str(pair.get("kalshiId") or "")
+        for other in open_positions:
+            if str(other.get("id") or "") == str(position.get("id") or ""):
+                continue
+            if other.get("status") != "open":
+                continue
+            if str(other.get("polyId") or "") == pair_poly and str(other.get("kalshiId") or "") == pair_kalshi:
+                return True
+        return False
+
+    def _analog_recovery_position(
+        self,
+        position: dict[str, Any],
+        pair: dict[str, Any],
+        poly: dict[str, Any],
+        kalshi: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        missing_venue = str(position.get("missingVenue") or "")
+        filled_venue = str(position.get("filledVenue") or "")
+        yes_mapping = str(pair.get("yesMapping") or pair.get("yes_mapping") or "kalshi_yes")
+
+        if missing_venue == "polymarket":
+            if filled_venue != "kalshi":
+                return None
+            if str(pair.get("kalshiId") or "") != str(position.get("kalshiId") or ""):
+                return None
+            if str(pair.get("polyId") or "") == str(position.get("polyId") or ""):
+                return None
+            derived = self._actions_for_filled_leg("kalshi", str(position.get("kalshiAction") or ""), yes_mapping)
+        elif missing_venue == "kalshi":
+            if filled_venue != "polymarket":
+                return None
+            if str(pair.get("polyId") or "") != str(position.get("polyId") or ""):
+                return None
+            if str(pair.get("kalshiId") or "") == str(position.get("kalshiId") or ""):
+                return None
+            derived = self._actions_for_filled_leg("polymarket", str(position.get("polyAction") or ""), yes_mapping)
+        else:
+            return None
+
+        if not derived:
+            return None
+        direction, poly_action, kalshi_action = derived
+        analog = dict(position)
+        analog.update(
+            {
+                "polyId": pair["polyId"],
+                "polyTitle": pair["polyTitle"],
+                "polyEndDate": poly.get("end_date") or "",
+                "kalshiId": pair["kalshiId"],
+                "kalshiTitle": pair["kalshiTitle"],
+                "kalshiEndDate": kalshi.get("end_date") or "",
+                "pairId": pair.get("id") or f"{pair['polyId']}::{pair['kalshiId']}",
+                "direction": direction,
+                "yesMapping": yes_mapping,
+                "polyAction": poly_action,
+                "kalshiAction": kalshi_action,
+                "analogRecoveryFromPairId": position.get("pairId") or self._position_pair_id(position),
+                "analogRecoveryFromPolyId": position.get("polyId"),
+                "analogRecoveryFromKalshiId": position.get("kalshiId"),
+            }
+        )
+        return analog
+
+    @staticmethod
+    def _actions_for_filled_leg(
+        filled_venue: str,
+        filled_action: str,
+        yes_mapping: str,
+    ) -> tuple[str, str, str] | None:
+        action = filled_action.upper()
+        for direction in ("A", "B"):
+            poly_action, kalshi_action = direction_actions(direction, yes_mapping)  # type: ignore[arg-type]
+            if filled_venue == "polymarket" and poly_action == action:
+                return direction, poly_action, kalshi_action
+            if filled_venue == "kalshi" and kalshi_action == action:
+                return direction, poly_action, kalshi_action
+        return None
+
+    @staticmethod
+    def _position_pair_id(position: dict[str, Any]) -> str:
+        return f"{position.get('polyId')}::{position.get('kalshiId')}"
+
+    @staticmethod
+    def _pair_from_position(position: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": position.get("pairId") or BotController._position_pair_id(position),
+            "polyId": position["polyId"],
+            "polyTitle": position["polyTitle"],
+            "kalshiId": position["kalshiId"],
+            "kalshiTitle": position["kalshiTitle"],
+            "yesMapping": position.get("yesMapping") or "kalshi_yes",
+        }
+
+    @staticmethod
+    def _venue_label(venue: str) -> str:
+        return "Polymarket" if venue == "polymarket" else "Kalshi"
+
+    @staticmethod
+    def _venue_end_date(position: dict[str, Any], market: dict[str, Any] | None, venue: str) -> str:
+        market = market or {}
+        if venue == "polymarket":
+            return str(market.get("end_date") or position.get("polyEndDate") or "")
+        return str(
+            market.get("expiration_time")
+            or market.get("latest_expiration_time")
+            or market.get("end_date")
+            or position.get("kalshiEndDate")
+            or ""
+        )
+
+    @staticmethod
+    def _market_status(market: dict[str, Any] | None) -> str:
+        return str((market or {}).get("status") or "")
+
+    @staticmethod
+    def _market_result(market: dict[str, Any] | None) -> str:
+        return str((market or {}).get("result") or "")
+
+    @classmethod
+    def _market_resolution_signal(cls, market: dict[str, Any] | None) -> dict[str, str] | None:
+        market = market or {}
+        status = cls._market_status(market).strip().lower()
+        if status in {"settled", "determined", "resolved", "finalized"}:
+            return {"reason": f"market_status_{status}"}
+        if cls._market_result(market):
+            return {"reason": "market_result_available"}
+        if market.get("resolved") is True:
+            return {"reason": "market_marked_resolved"}
+        return None
+
+    @classmethod
+    def _market_trade_closed_signal(cls, market: dict[str, Any] | None, end_date: str) -> dict[str, str] | None:
+        market = market or {}
+        status = cls._market_status(market).strip().lower()
+        if status in {"closed", "expired"}:
+            return {"reason": f"market_status_{status}"}
+        if market.get("closed") is True or market.get("archived") is True:
+            return {"reason": "market_marked_closed"}
+        if market.get("active") is False and status not in {"open", "active", "unopened"}:
+            return {"reason": "market_inactive"}
+        end_dt = cls._parse_market_datetime(end_date)
+        if end_dt and end_dt <= datetime.now(timezone.utc):
+            return {"reason": "market_end_time_elapsed"}
+        return None
+
+    @staticmethod
+    def _parse_market_datetime(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _latest_date(cls, first: str | None, second: str | None) -> str:
+        first_dt = cls._parse_market_datetime(first)
+        second_dt = cls._parse_market_datetime(second)
+        if first_dt and second_dt:
+            return (first if first_dt >= second_dt else second) or ""
+        return first or second or ""
 
     @staticmethod
     def _merge_market_changes(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:

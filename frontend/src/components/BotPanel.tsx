@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { useBot } from "../hooks/useBot";
-import type { BotMode, BotSettings } from "../types";
+import type { BotLog, BotMode, BotSettings } from "../types";
 
 const MODE_LABELS: Record<BotMode, string> = {
   off: "OFF",
@@ -228,8 +228,19 @@ export function BotPanel() {
               <NumberField label="Daily trades" value={draft.max_daily_trades} step={1} onChange={(v) => update("max_daily_trades", Math.floor(v))} />
               <NumberField label="Max fatal failures" value={draft.max_consecutive_failures} step={1} onChange={(v) => update("max_consecutive_failures", Math.floor(v))} />
               <Toggle label="Stop on API error" checked={draft.stop_on_api_error} onChange={(v) => update("stop_on_api_error", v)} />
-              <NumberField label="Poly fee %" value={draft.poly_fee * 100} step={0.1} onChange={(v) => update("poly_fee", v / 100)} />
-              <NumberField label="Kalshi fee %" value={draft.kalshi_fee * 100} step={0.1} onChange={(v) => update("kalshi_fee", v / 100)} />
+              <NumberField
+                label="Poly fallback fee %"
+                value={Number((draft.poly_fee * 100).toFixed(4))}
+                step={0.1}
+                tooltip="Used only when Polymarket market-level fees are unavailable."
+                onChange={(v) => update("poly_fee", v / 100)}
+              />
+              <NumberField
+                label="Kalshi fee %"
+                value={Number((draft.kalshi_fee * 100).toFixed(4))}
+                step={0.1}
+                onChange={(v) => update("kalshi_fee", v / 100)}
+              />
             </SettingsGroup>
 
             <SettingsGroup title="Telegram">
@@ -286,7 +297,7 @@ export function BotPanel() {
           empty="No executions or errors"
           rows={[
             ...executions.slice(0, 3).map((item) => describeRecord(item)),
-            ...errors.slice(0, 3).map((item) => describeRecord(item)),
+            ...errors.slice(0, 3).map((item) => describeBotEvent(item)),
           ]}
           tone={errors.length ? "text-red-300" : "text-blue-300"}
         />
@@ -300,7 +311,7 @@ export function BotPanel() {
               {recentLogs.slice(0, 8).map((log) => (
                 <div key={log.id} className="flex items-center justify-between gap-3 text-xs bg-gray-800/50 rounded px-3 py-2">
                   <span className={log.level === "error" ? "text-red-300" : log.level === "warning" ? "text-yellow-300" : "text-gray-300"}>
-                    {log.message}
+                    {describeLog(log)}
                   </span>
                   <span className="text-gray-600 shrink-0">{formatTime(log.createdAt)}</span>
                 </div>
@@ -538,9 +549,66 @@ function DecisionList({
 
 function describeRecord(item: Record<string, unknown>): string {
   const parts = Object.entries(item)
-    .filter(([, value]) => typeof value === "string" || typeof value === "number" || typeof value === "boolean")
+    .filter(([, value]) =>
+      (typeof value === "string" && value.trim().length > 0)
+      || typeof value === "number"
+      || typeof value === "boolean"
+    )
     .map(([key, value]) => `${key}: ${typeof value === "number" ? Number(value).toFixed(Math.abs(value) < 10 ? 2 : 0) : value}`);
   return parts.join(" | ");
+}
+
+function describeLog(log: BotLog): string {
+  return describeBotEvent(log);
+}
+
+interface BotEventLike {
+  eventType?: unknown;
+  message?: unknown;
+  data?: unknown;
+}
+
+function describeBotEvent(item: BotEventLike): string {
+  const eventType = stringValue(item.eventType);
+  const message = stringValue(item.message);
+  if (message) {
+    return eventType ? `${formatEventType(eventType)}: ${message}` : message;
+  }
+
+  const data = objectValue(item.data);
+  const reason = stringValue(data?.reason);
+  const exceptionType = stringValue(data?.exceptionType);
+  const error = stringValue(data?.error);
+  if (error) return eventType ? `${formatEventType(eventType)}: ${error}` : error;
+
+  if (eventType === "market_fetch_failed") {
+    return `Market fetch failed while refreshing live pair prices${exceptionType ? ` (${exceptionType})` : ""}`;
+  }
+  if (eventType === "circuit_breaker") {
+    return `Circuit breaker stopped the bot${reason ? `: ${formatEventType(reason)}` : ""}`;
+  }
+  if (eventType) return formatEventType(eventType);
+
+  const fallback = objectValue(item) ? describeRecord(item as Record<string, unknown>) : "";
+  return fallback || "Bot event";
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function formatEventType(value: string): string {
+  return value
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
 }
 
 function formatDateTime(raw?: string | null): string {

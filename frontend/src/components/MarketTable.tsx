@@ -109,7 +109,7 @@ export function MarketTable({
       markets.map((market) => ({
         market,
         key: getMarketKey(market),
-        searchableText: `${market.title} ${market.category}`.toLowerCase(),
+        searchableText: `${market.title} ${market.event_title} ${market.category} ${market.id}`.toLowerCase(),
       })),
     [markets],
   );
@@ -237,7 +237,7 @@ export function MarketTable({
   }
 
   return (
-    <div className="overflow-x-auto">
+    <div className="min-w-0 overflow-x-auto">
       <div className="px-3 py-2 border-b border-gray-800">
         <input
           type="text"
@@ -247,42 +247,52 @@ export function MarketTable({
           className="w-full px-3 py-1.5 bg-gray-800 border border-gray-700 rounded text-sm text-gray-100 placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
         />
       </div>
-      <table className="w-full text-sm table-fixed">
+      <table className="w-full min-w-[1080px] text-sm table-fixed">
+        <colgroup>
+          {onToggleSelect && <col className="w-[3.25%]" />}
+          <col className={onToggleSelect ? "w-[42.75%]" : "w-[46%]"} />
+          <col className="w-[10%]" />
+          <col className="w-[10%]" />
+          <col className="w-[11%]" />
+          <col className="w-[9%]" />
+          <col className="w-[7%]" />
+          <col className="w-[7%]" />
+        </colgroup>
         <thead>
           <tr className="border-b border-gray-700 text-left">
-            {onToggleSelect && <th className="pl-3 pr-1 py-2 w-[28px]" />}
+            {onToggleSelect && <th className="pl-3 pr-1 py-2" />}
             <th
-              className="px-3 py-2 cursor-pointer hover:text-white w-[34%]"
+              className="px-3 py-2 cursor-pointer hover:text-white"
               onClick={() => handleSort("title")}
             >
               Title <SortIcon field="title" />
             </th>
             <th
-              className="px-3 py-2 cursor-pointer hover:text-white whitespace-nowrap w-[13%]"
+              className="px-3 py-2 cursor-pointer hover:text-white whitespace-nowrap"
               onClick={() => handleSort("yes_bid")}
             >
               YES <SortIcon field="yes_bid" />
             </th>
             <th
-              className="px-3 py-2 cursor-pointer hover:text-white whitespace-nowrap w-[13%]"
+              className="px-3 py-2 cursor-pointer hover:text-white whitespace-nowrap"
               onClick={() => handleSort("no_bid")}
             >
               NO <SortIcon field="no_bid" />
             </th>
             <th
-              className="px-3 py-2 cursor-pointer hover:text-white whitespace-nowrap w-[12%]"
+              className="px-3 py-2 cursor-pointer hover:text-white whitespace-nowrap"
               onClick={() => handleSort("volume")}
             >
               Volume <SortIcon field="volume" />
             </th>
             <th
-              className="px-3 py-2 cursor-pointer hover:text-white whitespace-nowrap w-[12%]"
+              className="px-3 py-2 cursor-pointer hover:text-white whitespace-nowrap"
               onClick={() => handleSort("end_date")}
             >
               Closes <SortIcon field="end_date" />
             </th>
             <th
-              className={`px-3 py-2 cursor-pointer whitespace-nowrap w-[8%] text-center transition-colors ${
+              className={`px-3 py-2 cursor-pointer whitespace-nowrap text-center transition-colors ${
                 sortField === "ai" ? "text-fuchsia-300" : "text-gray-400 hover:text-white"
               }`}
               onClick={() => handleSort("ai")}
@@ -291,7 +301,7 @@ export function MarketTable({
               AI <SortIcon field="ai" />
             </th>
             <th
-              className={`px-3 py-2 cursor-pointer whitespace-nowrap w-[8%] text-center transition-colors ${
+              className={`px-3 py-2 cursor-pointer whitespace-nowrap text-center transition-colors ${
                 sortField === "edge" ? "text-yellow-300" : "text-gray-400 hover:text-white"
               }`}
               onClick={() => handleSort("edge")}
@@ -431,7 +441,8 @@ export function MarketTable({
 
 function getFees(): { polyFee: number; kalshiFee: number } {
   try {
-    return { polyFee: 0.02, kalshiFee: 0.07, ...JSON.parse(localStorage.getItem("thanos:fees") ?? "{}") };
+    const raw = localStorage.getItem("arbitroly:fees") ?? localStorage.getItem("thanos:fees") ?? "{}";
+    return { polyFee: 0.02, kalshiFee: 0.07, ...JSON.parse(raw) };
   } catch {
     return { polyFee: 0.02, kalshiFee: 0.07 };
   }

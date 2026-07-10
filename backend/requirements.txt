@@ -3,6 +3,6 @@ uvicorn[standard]
 httpx
 python-dotenv
 cryptography
-py-clob-client
-polymarket-client
+polymarket-client>=0.1.0b12
+py-builder-relayer-client
 websockets

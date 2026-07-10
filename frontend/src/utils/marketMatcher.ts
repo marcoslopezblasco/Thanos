@@ -5,23 +5,34 @@ const MAX_CANDIDATES_PER_TOKEN = 400;
 const MAX_CANDIDATES_PER_MARKET = 12;
 const SEARCH_STRUCTURED_PREFIXES = [
   "entity:",
-  "competition:",
   "combo:",
+  "prop:",
+  "period:",
   "signature:",
   "score:",
   "score-signature:",
   "score-winner:",
+  "stage:",
   "tie:",
 ];
 
 type MarketKind =
   | "exact_score"
+  | "both_teams_score"
+  | "no_goal"
+  | "player_goal"
+  | "player_assist"
+  | "player_first_goal"
+  | "player_start"
+  | "top_scorer"
   | "total"
   | "spread"
   | "draw"
   | "winner"
   | "advance"
+  | "advancement_method"
   | "elimination"
+  | "delay"
   | "best_host"
   | "host"
   | "regional_winner"
@@ -57,6 +68,7 @@ const STOP_WORDS = new Set([
   "el",
   "en",
   "for",
+  "fifa",
   "from",
   "get",
   "gets",
@@ -69,6 +81,8 @@ const STOP_WORDS = new Set([
   "lo",
   "los",
   "market",
+  "match",
+  "mens",
   "note",
   "of",
   "once",
@@ -82,12 +96,15 @@ const STOP_WORDS = new Set([
   "resolved",
   "resolves",
   "resolution",
+  "scheduled",
+  "soccer",
   "the",
   "this",
   "to",
   "yes",
   "will",
   "with",
+  "world",
 ]);
 
 const LOW_SIGNAL_TOKENS = new Set([
@@ -98,6 +115,7 @@ const LOW_SIGNAL_TOKENS = new Set([
   "close",
   "column",
   "contract",
+  "cup",
   "candidate",
   "candidates",
   "date",
@@ -105,14 +123,21 @@ const LOW_SIGNAL_TOKENS = new Set([
   "election",
   "elections",
   "event",
+  "fifa",
   "general",
   "highest",
+  "match",
   "made",
+  "mens",
+  "originally",
   "president",
   "presidential",
   "public",
+  "scheduled",
+  "soccer",
   "source",
   "target",
+  "world",
 ]);
 
 const KIND_WORDS = new Set([
@@ -233,6 +258,9 @@ interface IndexedMarket {
   exactScore: ExactScore | null;
   tiePolicy: TiePolicy;
   matchup: [string, string] | null;
+  propositionTags: Set<string>;
+  stages: Set<string>;
+  periods: Set<string>;
   subjects: Set<string>;
   coreSubjects: Set<string>;
   structuredTokens: Set<string>;
@@ -346,9 +374,12 @@ function indexMarket(market: Market): IndexedMarket {
   const line = extractLine(title) ?? extractLine(normalized);
   const exactScore = extractExactScore(title, normalized, matchup);
   const tiePolicy = extractTiePolicy(normalized);
-  const structuredTokens = extractStructuredTokens(normalized, kind, exactScore, tiePolicy);
+  const propositionTags = extractPropositionTags(title, normalized, kind, matchup);
+  const stages = extractStages(normalized);
+  const periods = extractPeriods(normalized);
+  const structuredTokens = extractStructuredTokens(normalized, kind, exactScore, tiePolicy, propositionTags, stages, periods);
   const searchTokens = new Set<string>([
-    ...coreTokenList.filter((token) => !KIND_WORDS.has(token)),
+    ...coreTokenList.filter((token) => !KIND_WORDS.has(token) && !LOW_SIGNAL_TOKENS.has(token)),
     ...coreSubjects,
     ...searchableStructuredTokens(structuredTokens),
   ]);
@@ -372,6 +403,9 @@ function indexMarket(market: Market): IndexedMarket {
     exactScore,
     tiePolicy,
     matchup,
+    propositionTags,
+    stages,
+    periods,
     subjects,
     coreSubjects,
     structuredTokens,
@@ -417,6 +451,9 @@ function scorePair(poly: IndexedMarket, kalshi: IndexedMarket) {
   const exactScoreScore = exactScoreCompatibility(poly.exactScore, kalshi.exactScore);
   const tiePolicyScore = tiePolicyCompatibility(poly.tiePolicy, kalshi.tiePolicy);
   const matchupScore = matchupCompatibility(poly.matchup, kalshi.matchup);
+  const propositionScore = setSimilarity(poly.propositionTags, kalshi.propositionTags);
+  const stageScore = setSimilarity(poly.stages, kalshi.stages);
+  const periodScore = setSimilarity(poly.periods, kalshi.periods);
   const entityMatch = sharedPrefixed(poly.structuredTokens, kalshi.structuredTokens, "entity:").length > 0;
   const competitionMatch = sharedPrefixed(poly.structuredTokens, kalshi.structuredTokens, "competition:").length > 0;
   const signatureMatch = sharedPrefixed(poly.structuredTokens, kalshi.structuredTokens, "signature:").length > 0;
@@ -432,6 +469,9 @@ function scorePair(poly: IndexedMarket, kalshi: IndexedMarket) {
     + dateScore * 0.03
     + kindScore * 0.04
     + lineScore * 0.03
+    + propositionScore * 0.14
+    + stageScore * 0.04
+    + periodScore * 0.04
     + (hasMatchupAnchor ? matchupScore * 0.08 : 0)
     + exactScoreScore * 0.22
     + tiePolicyScore * 0.08
@@ -455,6 +495,9 @@ function scorePair(poly: IndexedMarket, kalshi: IndexedMarket) {
     tiePolicyScore === 1 ? "same tie policy" : "",
     poly.tiePolicy && kalshi.tiePolicy && tiePolicyScore === 0 ? "different tie policy" : "",
     signatureMatch ? "same structured proposition" : "",
+    propositionScore >= 0.8 ? "same proposition tag" : "",
+    stageScore >= 0.8 ? "same stage" : "",
+    periodScore >= 0.8 ? "same time period" : "",
     competitionMatch ? "same competition" : "",
     entityMatch ? "same entity" : "",
     subjectScore >= 0.4 ? "shared subject" : "",
@@ -595,6 +638,17 @@ function classifyKindFromText(text: string): MarketKind {
   if (/\b(exact score|correct score|final score|score be)\b/.test(text) && /\b\d{1,2}\s*-\s*\d{1,2}\b/.test(text)) {
     return "exact_score";
   }
+  if (/\b(delay|delayed|weather delay|weather)\b/.test(text) && /\b(delay|delayed|postponed due to weather)\b/.test(text)) {
+    return "delay";
+  }
+  if (/\b(no goal|no goals|goalless|0\s*-\s*0)\b/.test(text) && /\b(scored?|score|final score)\b/.test(text)) return "no_goal";
+  if (/\bboth teams (?:to )?score\b|\bbtts\b/.test(text)) return "both_teams_score";
+  if (/\b(first goalscorer|first goal scorer|score the first goal|records? the first goal)\b/.test(text)) return "player_first_goal";
+  if (/\b(starts?|starter|starting lineup|starting line up)\b/.test(text)) return "player_start";
+  if (/\b(assists?|records? \d+\+? assists?)\b/.test(text)) return "player_assist";
+  if (/\b(top goalscorer|golden boot|lead .* goals|most goals)\b/.test(text)) return "top_scorer";
+  if (/\b(records?|scores?|score)\s+(?:at least\s+)?\d+\+?\s+goals?\b|\b\d+\+\s+goals?\b/.test(text)) return "player_goal";
+  if (/\bwins?\s+by\s+(?:more than|at least)?\s*\d+(?:\.\d+)?\s+goals?\b/.test(text)) return "spread";
   if (/\b(o u|over under|total|totals|over|under)\b/.test(text)) return "total";
   if (/\b(spread|handicap|point spread|run line|puck line)\b/.test(text)) return "spread";
   if (/\bdraw\b|\bend in a draw\b|\btie game\b/.test(text)) return "draw";
@@ -602,6 +656,9 @@ function classifyKindFromText(text: string): MarketKind {
   if (/\bannounced as (?:a )?hosts?\b|\bwho will host\b|\bhost for the\b/.test(text)) return "host";
   if (/\bwinner of\b.*\bcome from\b|\bcome from\b.*\bwinner\b/.test(text)) return "regional_winner";
   if (/\b(eliminated|elimination|knocked out|fail to advance|not advance)\b/.test(text)) return "elimination";
+  if (/\b(advance|advances|advancing|qualify|qualifies|victory)\b/.test(text) && /\b(extra time|penalt(?:y|ies)|shootout|regulation time)\b/.test(text)) {
+    return "advancement_method";
+  }
   if (/\b(to advance|advance to|advances|advancing|qualify|qualifies)\b/.test(text)) return "advance";
   if (/\b(winner|moneyline|beat|beats|defeat|defeats|win)\b/.test(text)) return "winner";
   if (/\b(champion|championship|world cup)\b/.test(text) && !extractMatchup(text)) return "tournament";
@@ -613,6 +670,9 @@ function extractStructuredTokens(
   kind: MarketKind,
   exactScore: ExactScore | null,
   tiePolicy: TiePolicy,
+  propositionTags: Set<string>,
+  stages: Set<string>,
+  periods: Set<string>,
 ): Set<string> {
   const tokens = new Set<string>();
   const years = [...text.matchAll(/\b(20[2-9][0-9])\b/g)].map((match) => match[1]);
@@ -625,6 +685,9 @@ function extractStructuredTokens(
   competitions.forEach((competition) => tokens.add(`competition:${competition}`));
   if (gender) tokens.add(`gender:${gender}`);
   if (tiePolicy) tokens.add(`tie:${tiePolicy}`);
+  propositionTags.forEach((tag) => tokens.add(`prop:${tag}`));
+  stages.forEach((stage) => tokens.add(`stage:${stage}`));
+  periods.forEach((period) => tokens.add(`period:${period}`));
   if (exactScore) {
     tokens.add(`score:${exactScore.homeScore}-${exactScore.awayScore}`);
     tokens.add(`score-signature:${exactScore.signature}`);
@@ -702,9 +765,16 @@ function extractGender(text: string, competitions: string[]): string | null {
 
 function extractMatchup(text: string): [string, string] | null {
   const match = text.match(
-    /\b(.{2,80}?)\s+(?:vs|v|versus|at|@)\s+(.{2,80}?)(?=\s+(?:winner|moneyline|to advance|advance|o u|over under|total|totals|spread|handicap|first half|second half|will|market)\b|[:?]|\s+-\s+|$)/,
+    /\b(.{2,80}?)\s+(?:vs?\.?|versus|at|@)\s+(.{2,80}?)(?=\s+(?:winner|moneyline|to advance|advance|o u|over under|total|totals|spread|handicap|first half|second half|will|market)\b|[:?]|\s+-\s+|$)/,
   );
   if (!match?.[1] || !match[2]) return null;
+  const leftEntities = extractEntitiesInOrder(match[1]);
+  const rightEntities = extractEntitiesInOrder(match[2]);
+  if (leftEntities.length > 0 && rightEntities.length > 0) {
+    const leftEntity = leftEntities[leftEntities.length - 1]!;
+    const rightEntity = rightEntities[0]!;
+    if (leftEntity !== rightEntity) return [leftEntity, rightEntity];
+  }
   const left = cleanupEntity(match[1]);
   const right = cleanupEntity(match[2]);
   if (!left || !right || left === right) return null;
@@ -778,6 +848,112 @@ function extractTiePolicy(text: string): TiePolicy {
   return null;
 }
 
+function extractPropositionTags(
+  title: string,
+  fullText: string,
+  kind: MarketKind,
+  matchup: [string, string] | null,
+): Set<string> {
+  const text = `${title} ${fullText}`;
+  const tags = new Set<string>();
+
+  if (kind === "exact_score") tags.add("exact_score");
+  if (kind === "advance") tags.add("advance");
+  if (kind === "advancement_method") tags.add("advancement_method");
+  if (kind === "elimination") tags.add("elimination");
+  if (kind === "delay") tags.add("delay");
+  if (kind === "spread") tags.add("margin");
+  if (kind === "total") {
+    tags.add("total");
+    extractTotalScopeTags(title, fullText, matchup).forEach((tag) => tags.add(tag));
+  }
+  if (kind === "winner") tags.add("winner");
+  if (kind === "top_scorer") tags.add("top_scorer");
+  if (kind === "player_goal") tags.add("player_goals");
+  if (kind === "player_assist") tags.add("player_assists");
+  if (kind === "player_first_goal") tags.add("first_goal");
+  if (kind === "player_start") tags.add("starter");
+  if (kind === "both_teams_score") tags.add("both_teams_score");
+  if (kind === "no_goal") tags.add("no_goal");
+
+  if (/\b(no goal|no goals|goalless)\b/.test(text)) tags.add("no_goal");
+  if (/\bboth teams (?:to )?score\b|\bbtts\b/.test(text)) tags.add("both_teams_score");
+  if (/\b(first goalscorer|first goal scorer|score the first goal|records? the first goal)\b/.test(text)) tags.add("first_goal");
+  if (/\b(starts?|starter|starting lineup|starting line up)\b/.test(text)) tags.add("starter");
+  if (/\bassists?\b/.test(text)) tags.add("player_assists");
+  if (/\b(top goalscorer|golden boot|lead .* goals|most goals)\b/.test(text)) tags.add("top_scorer");
+  if (/\b(records?|scores?|score)\s+(?:at least\s+)?\d+\+?\s+goals?\b|\b\d+\+\s+goals?\b/.test(text)) {
+    tags.add("player_goals");
+  }
+  if (/\bwins?\s+by\s+(?:more than|at least)?\s*\d+(?:\.\d+)?\s+goals?\b/.test(text)) tags.add("margin");
+  if (kind === "advancement_method") {
+    if (/\bextra time\b/.test(title) || /\bvia victory in extra time\b/.test(text)) tags.add("method_extra_time");
+    if (/\bpenalt(?:y|ies)(?: shootout)?\b|\bshootout\b/.test(title) || /\bvia victory in penalty shootout\b/.test(text)) {
+      tags.add("method_penalty_shootout");
+    }
+    if (/\bregulation time\b/.test(title) || /\bvia victory in regulation time\b/.test(text)) tags.add("method_regulation");
+  }
+
+  return tags;
+}
+
+function extractTotalScopeTags(
+  title: string,
+  fullText: string,
+  matchup: [string, string] | null,
+): Set<string> {
+  const tags = new Set<string>();
+  const text = `${title} ${fullText}`;
+  const subjectTitle = matchup ? stripLeadingMatchup(title, matchup) : title;
+  const teamSubjects = new Set<string>();
+  const entityPool = new Set<string>([...(matchup ?? []), ...extractEntities(title)]);
+
+  for (const entity of entityPool) {
+    const entityPattern = entityRegex(entity);
+    const titleTeamTotal = new RegExp(
+      `\\b${entityPattern}\\b\\s+(?:(?:first|second)\\s+half\\s+)?(?:o u|over under|over|under)\\s*[0-9]`,
+    ).test(subjectTitle);
+    const rulesTeamTotal = new RegExp(
+      `\\b${entityPattern}\\b\\s+(?:s\\s+)?score(?:s|d)?\\b|\\bbased solely on\\s+${entityPattern}\\b`,
+    ).test(text);
+    if (titleTeamTotal || rulesTeamTotal) teamSubjects.add(entity);
+  }
+
+  if (teamSubjects.size > 0) {
+    tags.add("team_total");
+    teamSubjects.forEach((entity) => tags.add(`team_total:${entity}`));
+    return tags;
+  }
+
+  tags.add("match_total");
+  return tags;
+}
+
+function stripLeadingMatchup(title: string, matchup: [string, string]): string {
+  const [first, second] = matchup.map(entityRegex);
+  const pattern = new RegExp(
+    `^.*?\\b${first}\\b\\s+(?:vs?\\.?|versus|at|@)\\s+\\b${second}\\b\\s*[:.\\-]?\\s*`,
+  );
+  return title.replace(pattern, "");
+}
+
+function extractStages(text: string): Set<string> {
+  const stages = new Set<string>();
+  if (/\b(round of 16|last 16)\b/.test(text)) stages.add("round_16");
+  if (/\bquarter(?:-| )?finals?\b|\bqf\b/.test(text)) stages.add("quarterfinal");
+  if (/\bsemi(?:-| )?finals?\b|\bsf\b/.test(text)) stages.add("semifinal");
+  if (/\bfinals?\b/.test(text)) stages.add("final");
+  return stages;
+}
+
+function extractPeriods(text: string): Set<string> {
+  const periods = new Set<string>();
+  if (/\b(first half|1st half)\b/.test(text)) periods.add("first_half");
+  if (/\b(second half|2nd half)\b/.test(text)) periods.add("second_half");
+  if (/\b(final score|90 minutes|regulation|entire game|full match|full tournament)\b/.test(text)) periods.add("full_event");
+  return periods;
+}
+
 function extractScoreWinner(text: string, firstScore: number, secondScore: number): string | "draw" | null {
   if (firstScore === secondScore || /\bdraw\b/.test(text)) return "draw";
   const beforeWins = text.match(/\b([a-z][a-z ]{1,50}?)\s+wins?\s+\d{1,2}\s*-\s*\d{1,2}\b/)?.[1];
@@ -813,8 +989,10 @@ function extractSubjects(title: string, tokenList: string[], matchup: [string, s
 function extractLine(text: string): number | null {
   const patterns = [
     /\b(?:o u|over under|total|totals|over|under)\s*([0-9]+(?:\.[0-9]+)?)/,
+    /\bwins?\s+by\s+(?:more than|at least)?\s*([0-9]+(?:\.[0-9]+)?)\s+goals?\b/,
     /\b([0-9]+(?:\.[0-9]+)?)\s*(?:goals|points|runs|total)\b/,
     /\b(?:spread|handicap|line)\s*(-?[0-9]+(?:\.[0-9]+)?)/,
+    /\(\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*\)/,
   ];
   for (const pattern of patterns) {
     const match = text.match(pattern);
@@ -859,6 +1037,7 @@ function exactScoreCompatibility(a: ExactScore | null, b: ExactScore | null): nu
 function lineCompatibility(a: number | null, b: number | null, aKind: MarketKind, bKind: MarketKind): number {
   if (a === null && b === null) return 0.4;
   if (a === null || b === null) return aKind === bKind && (aKind === "total" || aKind === "spread") ? 0 : 0.25;
+  if (aKind === "spread" && bKind === "spread") return Math.abs(Math.abs(a) - Math.abs(b)) <= 0.01 ? 1 : 0.15;
   return Math.abs(a - b) <= 0.01 ? 1 : 0.15;
 }
 
@@ -885,12 +1064,143 @@ function clampIncompatiblePairScore(
     score = Math.min(score, 0.24);
   }
   if (poly.exactScore && kalshi.exactScore && exactScoreScore < 0.9) {
-    score = Math.min(score, 0.46);
+    score = Math.min(score, 0.12);
+  }
+  if (oneSidedExactScore(poly, kalshi)) {
+    score = Math.min(score, 0.22);
+  }
+  if (propositionTagsConflict(poly.propositionTags, kalshi.propositionTags)) {
+    score = Math.min(score, 0.18);
+  }
+  if (fixtureConflict(poly, kalshi)) {
+    score = Math.min(score, 0.12);
+  }
+  if (lineConflict(poly, kalshi)) {
+    score = Math.min(score, 0.18);
+  }
+  if (stageConflict(poly, kalshi)) {
+    score = Math.min(score, 0.2);
+  }
+  if (periodConflict(poly.periods, kalshi.periods)) {
+    score = Math.min(score, 0.2);
+  }
+  if (entityRequiredButMissing(poly, kalshi, entityMatch)) {
+    score = Math.min(score, 0.22);
   }
   if (poly.tiePolicy && kalshi.tiePolicy && tiePolicyScore === 0) {
     score = Math.min(score, 0.5);
   }
   return score;
+}
+
+function oneSidedExactScore(a: IndexedMarket, b: IndexedMarket): boolean {
+  return Boolean((a.exactScore && !b.exactScore) || (!a.exactScore && b.exactScore));
+}
+
+function propositionTagsConflict(a: Set<string>, b: Set<string>): boolean {
+  if (!a.size || !b.size) return false;
+
+  const aTeamTotals = specificTags(a, "team_total:");
+  const bTeamTotals = specificTags(b, "team_total:");
+  if (a.has("team_total") && b.has("team_total") && aTeamTotals.size && bTeamTotals.size) {
+    return !setsIntersect(aTeamTotals, bTeamTotals);
+  }
+  if ((a.has("team_total") && b.has("match_total")) || (a.has("match_total") && b.has("team_total"))) {
+    return true;
+  }
+  const aMethods = specificTags(a, "method_");
+  const bMethods = specificTags(b, "method_");
+  if (a.has("advancement_method") && b.has("advancement_method") && aMethods.size && bMethods.size) {
+    return !setsIntersect(aMethods, bMethods);
+  }
+
+  const shared = [...a].some((tag) => b.has(tag));
+  if (shared) return false;
+
+  const hardGroups = [
+    "advance",
+    "advancement_method",
+    "delay",
+    "elimination",
+    "exact_score",
+    "match_total",
+    "margin",
+    "team_total",
+    "total",
+    "winner",
+    "top_scorer",
+    "player_goals",
+    "player_assists",
+    "first_goal",
+    "starter",
+    "both_teams_score",
+    "no_goal",
+  ];
+  return hardGroups.some((tag) => a.has(tag)) && hardGroups.some((tag) => b.has(tag));
+}
+
+function fixtureConflict(a: IndexedMarket, b: IndexedMarket): boolean {
+  if (!isFixtureScoped(a) || !isFixtureScoped(b)) return false;
+  if (a.matchup && b.matchup) return matchupCompatibility(a.matchup, b.matchup) < 0.75;
+  if (a.matchup && !b.matchup) return !entitiesCoverMatchup(b.structuredTokens, a.matchup);
+  if (!a.matchup && b.matchup) return !entitiesCoverMatchup(a.structuredTokens, b.matchup);
+  return false;
+}
+
+function isFixtureScoped(market: IndexedMarket): boolean {
+  if (market.propositionTags.has("match_total") || market.propositionTags.has("team_total")) return true;
+  if (market.propositionTags.has("advancement_method") || market.propositionTags.has("delay")) return true;
+  return new Set<MarketKind>([
+    "exact_score",
+    "both_teams_score",
+    "no_goal",
+    "spread",
+    "total",
+    "draw",
+    "winner",
+  ]).has(market.kind);
+}
+
+function entitiesCoverMatchup(tokens: Set<string>, matchup: [string, string]): boolean {
+  return matchup.every((entity) => tokens.has(`entity:${entity}`));
+}
+
+function lineConflict(a: IndexedMarket, b: IndexedMarket): boolean {
+  if (a.line === null || b.line === null) return false;
+  const lineSensitive = new Set(["spread", "total", "player_goal", "player_assist"]);
+  if (!lineSensitive.has(a.kind) && !lineSensitive.has(b.kind)) return false;
+  if (a.kind === "spread" && b.kind === "spread") {
+    return Math.abs(Math.abs(a.line) - Math.abs(b.line)) > 0.01;
+  }
+  return Math.abs(a.line - b.line) > 0.01;
+}
+
+function stageConflict(a: IndexedMarket, b: IndexedMarket): boolean {
+  if (!a.stages.size || !b.stages.size) return false;
+  const shared = [...a.stages].some((stage) => b.stages.has(stage));
+  if (shared) return false;
+  return a.kind === "advance" || b.kind === "advance" || a.kind === "elimination" || b.kind === "elimination";
+}
+
+function periodConflict(a: Set<string>, b: Set<string>): boolean {
+  if (!a.size || !b.size) return false;
+  return ![...a].some((period) => b.has(period));
+}
+
+function entityRequiredButMissing(a: IndexedMarket, b: IndexedMarket, entityMatch: boolean): boolean {
+  if (entityMatch || matchupCompatibility(a.matchup, b.matchup) >= 0.75) return false;
+  const entitySpecificKinds = new Set<MarketKind>([
+    "advance",
+    "elimination",
+    "player_goal",
+    "player_assist",
+    "player_first_goal",
+    "player_start",
+    "top_scorer",
+    "winner",
+    "spread",
+  ]);
+  return entitySpecificKinds.has(a.kind) && entitySpecificKinds.has(b.kind);
 }
 
 function domainCompatible(a: MarketDomain, b: MarketDomain): boolean {
@@ -963,14 +1273,30 @@ function sharedPrefixed(a: Set<string>, b: Set<string>, prefix: string): string[
   return [...a].filter((token) => token.startsWith(prefix) && b.has(token));
 }
 
+function specificTags(tags: Set<string>, prefix: string): Set<string> {
+  return new Set([...tags].filter((tag) => tag.startsWith(prefix)));
+}
+
+function setsIntersect<T>(a: Set<T>, b: Set<T>): boolean {
+  return [...a].some((item) => b.has(item));
+}
+
 function entityTokens(value: string): string[] {
   return cleanupEntity(value).split(" ").filter(Boolean);
+}
+
+function entityRegex(value: string): string {
+  return entityTokens(value).map(escapeRegExp).join("\\s+");
 }
 
 function cleanupEntity(value: string): string {
   return tokenize(value)
     .filter((token) => !KIND_WORDS.has(token))
     .join(" ");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function tokenize(value: string): string[] {

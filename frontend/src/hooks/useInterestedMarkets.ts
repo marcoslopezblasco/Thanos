@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 
-const STORAGE_KEY = "thanos-interested-markets";
+const STORAGE_KEY = "arbitroly-interested-markets";
+const LEGACY_STORAGE_KEY = "thanos-interested-markets";
 
 interface InterestedEntry {
   id: string;
@@ -16,7 +17,7 @@ let cachedSnapshot: InterestedEntry[] = readFromStorage();
 
 function readFromStorage(): InterestedEntry[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
     return raw ? JSON.parse(raw) : [];
   } catch {
     return [];

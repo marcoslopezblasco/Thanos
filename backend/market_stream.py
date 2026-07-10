@@ -9,7 +9,7 @@ import httpx
 import websockets
 
 import kalshi as kalshi_data
-import polymarket as poly_data
+import polymarket_data as poly_data
 from depth import analyse_depth as analyse_depth_rest
 from depth import analyse_depth_from_books
 from store import store
@@ -248,10 +248,12 @@ class MarketStream:
         max_bet_dollars: float = 100_000.0,
         poly_fee: float = 0.0,
         kalshi_fee: float = 0.0,
+        yes_mapping: str = "kalshi_yes",
     ) -> dict:
         await self.ensure_targets([poly_id], [kalshi_id])
         await self._wait_for_cache([poly_id], [kalshi_id], 1.0)
         async with self._lock:
+            poly_market = _copy_market(self._poly_markets.get(poly_id, {}))
             tokens = self._poly_market_tokens.get(poly_id, {})
             yes_book = _copy_poly_book(self._poly_books.get(tokens.get("YES", "")))
             no_book = _copy_poly_book(self._poly_books.get(tokens.get("NO", "")))
@@ -270,6 +272,8 @@ class MarketStream:
                 max_bet_dollars=max_bet_dollars,
                 poly_fee=poly_fee,
                 kalshi_fee=kalshi_fee,
+                yes_mapping=yes_mapping,
+                poly_market=poly_market,
             )
             result["source"] = "websocket-cache"
             return result
@@ -282,6 +286,8 @@ class MarketStream:
             max_bet_dollars,
             poly_fee,
             kalshi_fee,
+            yes_mapping,
+            poly_market,
         )
 
     async def snapshot(

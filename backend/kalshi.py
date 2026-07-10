@@ -2,13 +2,18 @@ import base64
 import hashlib
 import os
 import time
+import asyncio
 import httpx
-from datetime import datetime
+from datetime import datetime, timezone
 
 PROJECT_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 BASE_URL = os.getenv("KALSHI_BASE_URL_OVERRIDE", "").strip() or "https://api.elections.kalshi.com/trade-api/v2"
 EVENTS_ENDPOINT = f"{BASE_URL}/events"
+MARKETS_ENDPOINT = f"{BASE_URL}/markets"
 _SIGNING_KEY_CACHE: dict[str, object] = {"secret": "", "private_key": None}
+MARKET_PAGE_LIMIT = 1000
+EVENT_PAGE_LIMIT = 200
+WINDOW_FETCH_CONCURRENCY = 3
 
 
 def _env(*names: str) -> str:
@@ -162,6 +167,11 @@ def _normalize_market(raw: dict, event_title: str = "", event_category: str = ""
         "best_bid": yes_bid,
         "best_ask": yes_ask,
         "end_date": raw.get("close_time", raw.get("latest_expiration_time", "")),
+        "status": raw.get("status", ""),
+        "result": raw.get("result", ""),
+        "settlement_value": raw.get("settlement_value_dollars", ""),
+        "expiration_time": raw.get("expiration_time", ""),
+        "latest_expiration_time": raw.get("latest_expiration_time", ""),
         "source": "kalshi",
         "url": url,
         "condition_id": ticker,
@@ -205,15 +215,194 @@ def _estimate_liquidity(raw: dict, yes_bid: float, yes_ask: float, no_bid: float
     return sum(_parse_fixed_point(raw.get(field, 0)) * price for field, price in size_fields.items())
 
 
-def _iso_to_unix(iso_str: str) -> int | None:
+def _iso_to_unix(iso_str: str, end_of_day: bool = False) -> int | None:
     """Convert ISO8601 date string to Unix timestamp (seconds)."""
     if not iso_str:
         return None
     try:
-        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        value = iso_str.strip()
+        if len(value) == 10:
+            dt = datetime.fromisoformat(value)
+            if end_of_day:
+                dt = dt.replace(hour=23, minute=59, second=59)
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.timestamp())
     except (ValueError, TypeError):
         return None
+
+
+def _date_key(value: str) -> str:
+    return str(value or "")[:10]
+
+
+def _passes_filters(
+    market: dict,
+    end_date_min: str | None = None,
+    end_date_max: str | None = None,
+    volume_min: float | None = None,
+    liquidity_min: float | None = None,
+) -> bool:
+    end_date = _date_key(market.get("end_date", ""))
+    if end_date_min and (not end_date or end_date < _date_key(end_date_min)):
+        return False
+    if end_date_max and (not end_date or end_date > _date_key(end_date_max)):
+        return False
+    if volume_min is not None and volume_min > 0 and market["volume"] < volume_min:
+        return False
+    if liquidity_min is not None and liquidity_min > 0 and market["liquidity"] < liquidity_min:
+        return False
+    return True
+
+
+def _event_metadata(event: dict) -> dict:
+    return {
+        "title": event.get("title", ""),
+        "category": event.get("category", ""),
+    }
+
+
+def _open_status(raw: dict) -> bool:
+    return str(raw.get("status", "")).lower() in {"active", "open"}
+
+
+def _apply_close_params(params: dict, min_close_ts: int | None, max_close_ts: int | None) -> dict:
+    if min_close_ts is not None:
+        params["min_close_ts"] = min_close_ts
+    if max_close_ts is not None:
+        params["max_close_ts"] = max_close_ts
+    return params
+
+
+async def _get_json(client: httpx.AsyncClient, url: str, params: dict, headers: dict) -> dict:
+    for attempt in range(4):
+        resp = await client.get(url, params=params, headers=headers)
+        if resp.status_code != 429:
+            resp.raise_for_status()
+            return resp.json()
+
+        retry_after = resp.headers.get("retry-after")
+        try:
+            delay = float(retry_after) if retry_after else 1.0 + attempt
+        except ValueError:
+            delay = 1.0 + attempt
+        await asyncio.sleep(delay)
+
+    resp.raise_for_status()
+    return {}
+
+
+async def _fetch_market_pages(
+    client: httpx.AsyncClient,
+    params: dict,
+    max_pages: int,
+) -> tuple[list[dict], bool]:
+    markets: list[dict] = []
+    cursor = None
+    auth_headers = _build_auth_headers("GET", "/trade-api/v2/markets")
+
+    for _ in range(max_pages):
+        page_params = dict(params)
+        if cursor:
+            page_params["cursor"] = cursor
+        data = await _get_json(client, MARKETS_ENDPOINT, page_params, auth_headers)
+        markets.extend(data.get("markets", []))
+        cursor = data.get("cursor")
+        if not cursor:
+            return markets, False
+
+    return markets, bool(cursor)
+
+
+async def _fetch_market_window(
+    client: httpx.AsyncClient,
+    min_close_ts: int,
+    max_close_ts: int,
+    max_pages: int,
+) -> list[dict]:
+    params = _apply_close_params(
+        {"limit": MARKET_PAGE_LIMIT, "status": "open", "mve_filter": "exclude"},
+        min_close_ts,
+        max_close_ts,
+    )
+    markets, _ = await _fetch_market_pages(client, params, max_pages)
+    return markets
+
+
+async def _fetch_event_pages(
+    client: httpx.AsyncClient,
+    max_pages: int,
+    min_close_ts: int | None,
+) -> tuple[list[dict], dict[str, dict]]:
+    events: list[dict] = []
+    metadata: dict[str, dict] = {}
+    cursor = None
+    auth_headers = _build_auth_headers("GET", "/trade-api/v2/events")
+
+    for _ in range(max_pages):
+        params: dict = {"limit": EVENT_PAGE_LIMIT, "with_nested_markets": "true", "status": "open"}
+        if min_close_ts is not None:
+            # /events supports min_close_ts, but not max_close_ts.
+            params["min_close_ts"] = min_close_ts
+        if cursor:
+            params["cursor"] = cursor
+
+        data = await _get_json(client, EVENTS_ENDPOINT, params, auth_headers)
+        page_events = data.get("events", [])
+        if not page_events:
+            break
+
+        for event in page_events:
+            ticker = event.get("event_ticker", "")
+            if ticker:
+                metadata[ticker] = _event_metadata(event)
+        events.extend(page_events)
+
+        cursor = data.get("cursor")
+        if not cursor:
+            break
+
+    return events, metadata
+
+
+async def _fetch_event_metadata(
+    client: httpx.AsyncClient,
+    event_tickers: list[str],
+) -> dict[str, dict]:
+    metadata: dict[str, dict] = {}
+    auth_headers = _build_auth_headers("GET", "/trade-api/v2/events")
+    batches = [event_tickers[i:i + 80] for i in range(0, len(event_tickers), 80)]
+
+    for batch in batches:
+        data = await _get_json(
+            client,
+            EVENTS_ENDPOINT,
+            {"tickers": ",".join(batch), "limit": min(EVENT_PAGE_LIMIT, len(batch))},
+            auth_headers,
+        )
+        events = data.get("events", [])
+        for event in events:
+            ticker = event.get("event_ticker", "")
+            if ticker:
+                metadata[ticker] = _event_metadata(event)
+
+    return metadata
+
+
+def _close_windows(min_close_ts: int | None, max_close_ts: int | None) -> list[tuple[int, int]]:
+    now = int(time.time())
+    start = min_close_ts if min_close_ts is not None else now - (6 * 60 * 60)
+
+    if max_close_ts is not None:
+        return [(start, max_close_ts)] if max_close_ts > start else []
+
+    boundaries = [start]
+    for days in (1, 2, 4, 7, 10, 14, 18, 22, 26, 30):
+        boundaries.append(now + (days * 24 * 60 * 60))
+    return [(left, right) for left, right in zip(boundaries, boundaries[1:]) if right > left]
 
 
 async def fetch_markets_by_tickers(tickers: list[str]) -> list[dict]:
@@ -240,68 +429,86 @@ async def fetch_all_markets(
     liquidity_min: float | None = None,
 ) -> list[dict]:
     """
-    Fetch markets from Kalshi via the /events endpoint (with nested markets).
-    The /markets endpoint only returns low-volume KXMV experimental markets;
-    the real political/economic markets are nested inside events.
-    """
-    all_markets = []
-    cursor = None
-    limit = 200  # events endpoint max per request
+    Fetch open Kalshi prediction markets.
 
-    use_date_filter = bool(end_date_min or end_date_max)
+    Kalshi's /events pagination starts with far-future events, while /markets
+    can be dominated by one active product family. Use both, plus bounded
+    close-time windows, so current sports/weather markets do not get buried.
+    """
+    raw_by_ticker: dict[str, dict] = {}
+    event_metadata: dict[str, dict] = {}
+
     min_close_ts = _iso_to_unix(end_date_min) if end_date_min else None
-    max_close_ts = _iso_to_unix(end_date_max) if end_date_max else None
+    max_close_ts = _iso_to_unix(end_date_max, end_of_day=True) if end_date_max else None
 
     async with httpx.AsyncClient(timeout=60.0) as client:
-        for _ in range(max_pages):
-            params: dict = {"limit": limit, "with_nested_markets": "true"}
+        events, event_metadata = await _fetch_event_pages(client, max_pages, min_close_ts)
+        for event in events:
+            for raw in event.get("markets", []):
+                if _open_status(raw):
+                    ticker = raw.get("ticker", "")
+                    if ticker:
+                        raw_by_ticker[ticker] = raw
 
-            if use_date_filter:
-                if min_close_ts:
-                    params["min_close_ts"] = min_close_ts
-                if max_close_ts:
-                    params["max_close_ts"] = max_close_ts
-            else:
-                params["status"] = "open"
+        if end_date_min or end_date_max:
+            base_params = _apply_close_params(
+                {"limit": MARKET_PAGE_LIMIT, "status": "open", "mve_filter": "exclude"},
+                min_close_ts,
+                max_close_ts,
+            )
+            base_markets, _ = await _fetch_market_pages(client, base_params, max_pages)
+            for raw in base_markets:
+                ticker = raw.get("ticker", "")
+                if ticker and _open_status(raw):
+                    raw_by_ticker[ticker] = raw
 
-            if cursor:
-                params["cursor"] = cursor
+        window_markets: list[list[dict]] = []
+        close_windows = _close_windows(min_close_ts, max_close_ts)
+        if close_windows:
+            semaphore = asyncio.Semaphore(WINDOW_FETCH_CONCURRENCY)
 
-            auth_headers = _build_auth_headers("GET", "/trade-api/v2/events")
-            resp = await client.get(EVENTS_ENDPOINT, params=params, headers=auth_headers)
-            resp.raise_for_status()
-            data = resp.json()
+            async def fetch_window(start: int, end: int) -> list[dict]:
+                async with semaphore:
+                    return await _fetch_market_window(client, start, end, max_pages)
 
-            events = data.get("events", [])
-            if not events:
-                break
+            window_markets = await asyncio.gather(
+                *[fetch_window(start, end) for start, end in close_windows]
+            )
 
-            for event in events:
-                event_title = event.get("title", "")
-                event_category = event.get("category", "")
-                for raw in event.get("markets", []):
-                    if use_date_filter:
-                        status = raw.get("status", "")
-                        if status not in ("active", "open"):
-                            continue
+        for markets in window_markets:
+            for raw in markets:
+                ticker = raw.get("ticker", "")
+                if ticker and _open_status(raw):
+                    raw_by_ticker[ticker] = raw
 
-                    market = _normalize_market(raw, event_title=event_title, event_category=event_category)
+        missing_event_tickers = sorted(
+            {
+                raw.get("event_ticker", "")
+                for raw in raw_by_ticker.values()
+                if raw.get("event_ticker") and raw.get("event_ticker") not in event_metadata
+            }
+        )
+        if missing_event_tickers:
+            event_metadata.update(await _fetch_event_metadata(client, missing_event_tickers))
 
-                    if volume_min is not None and volume_min > 0:
-                        if market["volume"] < volume_min:
-                            continue
+    markets = []
+    for raw in raw_by_ticker.values():
+        meta = event_metadata.get(raw.get("event_ticker", ""), {})
+        market = _normalize_market(
+            raw,
+            event_title=meta.get("title", ""),
+            event_category=meta.get("category", ""),
+        )
+        if _passes_filters(
+            market,
+            end_date_min=end_date_min,
+            end_date_max=end_date_max,
+            volume_min=volume_min,
+            liquidity_min=liquidity_min,
+        ):
+            markets.append(market)
 
-                    if liquidity_min is not None and liquidity_min > 0:
-                        if market["liquidity"] < liquidity_min:
-                            continue
-
-                    all_markets.append(market)
-
-            cursor = data.get("cursor")
-            if not cursor:
-                break
-
-    return all_markets
+    return sorted(markets, key=lambda m: m["volume"], reverse=True)
 
 
 async def fetch_balance() -> dict:

@@ -13,10 +13,14 @@ POLY_MARKET_ID = "561975"
 KALSHI_TICKER = "KXPRESNOMR-28-MR"
 MAX_SPEND_PER_PLATFORM = Decimal("2.00")
 MAX_TOTAL_LOSS = Decimal("0.20")
+NO_FILL_BUY_MAX_SPEND = MAX_SPEND_PER_PLATFORM
+NO_FILL_BUY_PRICE = Decimal("0.001")
+NO_FILL_SELL_MIN_PRICE = Decimal("0.999")
 MAX_KALSHI_FLATTEN_CASH_COST = Decimal("11.02")
 MIN_KALSHI_SELL_ALL_PROCEEDS = Decimal("22.94")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = PROJECT_ROOT / "backend"
+NO_FILL_CODES = {"fok_not_filled", "unmatched", "not_enough_balance"}
 
 
 def abort(message: str) -> None:
@@ -98,7 +102,7 @@ def run_poly_live() -> Decimal:
 
     with SecureClient.create(private_key=private_key, wallet=wallet) as client:
         try:
-            buy = client.place_market_order(
+            signed_buy = client.create_market_order(
                 token_id=yes_token,
                 side="BUY",
                 amount=str(buy_amount),
@@ -106,19 +110,21 @@ def run_poly_live() -> Decimal:
                 max_price=str(best_ask),
                 order_type="FOK",
             )
+            buy = client.post_order(signed_buy)
         except Exception as exc:
             abort(f"Polymarket buy rejected before fill: {exc}")
         print(f"POLY_BUY ok={buy.ok} status={getattr(buy, 'status', '')}")
         if not buy.ok:
             abort(f"Polymarket buy rejected: {buy.code} {buy.message}")
         try:
-            sell = client.place_market_order(
+            signed_sell = client.create_market_order(
                 token_id=yes_token,
                 side="SELL",
                 shares="1",
                 min_price=str(best_bid),
                 order_type="FOK",
             )
+            sell = client.post_order(signed_sell)
         except Exception as exc:
             abort(f"Polymarket sell rejected after buy: {exc}")
         print(f"POLY_SELL ok={sell.ok} status={getattr(sell, 'status', '')}")
@@ -127,6 +133,97 @@ def run_poly_live() -> Decimal:
         loss = buy_amount - best_bid
         print(f"POLY_DONE estimated_loss={loss}")
         return loss
+
+
+def _expect_poly_no_fill(label: str, result: object) -> None:
+    ok = bool(getattr(result, "ok", False))
+    status = str(getattr(result, "status", ""))
+    code = str(getattr(result, "code", ""))
+    message = str(getattr(result, "message", ""))
+    print(
+        f"POLY_NO_FILL_{label} ok={ok} status={status} "
+        f"code={code} message={message[:160]}"
+    )
+    if ok:
+        abort(f"Polymarket no-fill {label} unexpectedly matched or went live")
+    if "invalid order version" in message.lower():
+        abort(f"Polymarket no-fill {label} hit invalid order version")
+    if code not in NO_FILL_CODES:
+        abort(f"Polymarket no-fill {label} returned unexpected code={code} message={message}")
+
+
+def _expect_poly_no_fill_exception(label: str, exc: Exception) -> None:
+    message = str(exc)
+    print(f"POLY_NO_FILL_{label} exception={message[:200]}")
+    lowered = message.lower()
+    if "invalid order version" in lowered:
+        abort(f"Polymarket no-fill {label} hit invalid order version")
+    if (
+        "fok orders are fully filled or killed" not in lowered
+        and "order couldn't be fully filled" not in lowered
+        and "not enough balance" not in lowered
+    ):
+        abort(f"Polymarket no-fill {label} submit failed unexpectedly: {message}")
+
+
+def run_poly_no_fill() -> None:
+    from polymarket import SecureClient
+
+    private_key = os.getenv("POLYMARKET_PRIVATE_KEY")
+    wallet = os.getenv("POLYMARKET_FUNDER_ADDRESS") or None
+    if not private_key:
+        abort("missing POLYMARKET_PRIVATE_KEY")
+
+    question, yes_token = load_poly_yes_token()
+    with SecureClient.create(private_key=private_key, wallet=wallet) as client:
+        book = client.get_order_book(token_id=yes_token)
+        asks = list(book.asks or [])
+        bids = list(book.bids or [])
+        if not asks or not bids:
+            abort("Polymarket YES order book is empty")
+        best_ask = min(Decimal(str(level.price)) for level in asks)
+        best_bid = max(Decimal(str(level.price)) for level in bids)
+        if best_ask <= NO_FILL_BUY_PRICE:
+            abort(f"best ask {best_ask} is too close to no-fill buy price {NO_FILL_BUY_PRICE}")
+        if best_bid >= NO_FILL_SELL_MIN_PRICE:
+            abort(f"best bid {best_bid} is too close to no-fill sell price {NO_FILL_SELL_MIN_PRICE}")
+
+        print(f"POLY_NO_FILL question={question}")
+        print(
+            "POLY_NO_FILL "
+            f"bid={best_bid} ask={best_ask} buy_price={NO_FILL_BUY_PRICE} "
+            f"buy_max_spend={NO_FILL_BUY_MAX_SPEND} sell_min_price={NO_FILL_SELL_MIN_PRICE}"
+        )
+
+        try:
+            signed_buy = client.create_market_order(
+                token_id=yes_token,
+                side="BUY",
+                amount=str(NO_FILL_BUY_MAX_SPEND),
+                max_spend=str(NO_FILL_BUY_MAX_SPEND),
+                max_price=str(NO_FILL_BUY_PRICE),
+                order_type="FOK",
+            )
+            buy = client.post_order(signed_buy)
+        except Exception as exc:
+            _expect_poly_no_fill_exception("BUY", exc)
+        else:
+            _expect_poly_no_fill("BUY", buy)
+
+        try:
+            signed_sell = client.create_market_order(
+                token_id=yes_token,
+                side="SELL",
+                shares="1",
+                min_price=str(NO_FILL_SELL_MIN_PRICE),
+                order_type="FOK",
+            )
+            sell = client.post_order(signed_sell)
+        except Exception as exc:
+            _expect_poly_no_fill_exception("SELL", exc)
+        else:
+            _expect_poly_no_fill("SELL", sell)
+        print("POLY_NO_FILL_OK")
 
 
 def _kalshi_imports():
@@ -601,6 +698,8 @@ def main() -> None:
     if mode == "poly-preflight":
         run_poly_preflight()
         print("POLY_PREFLIGHT_OK")
+    elif mode == "poly-no-fill":
+        run_poly_no_fill()
     elif mode == "poly-live":
         loss = run_poly_live()
         if loss > MAX_TOTAL_LOSS:

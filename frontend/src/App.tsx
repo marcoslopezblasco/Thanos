@@ -13,20 +13,20 @@ import { PositionsPanel } from "./components/PositionsPanel";
 import { BotPanel } from "./components/BotPanel";
 import { excludeSuggestedPairs, findSuggestedMatches, getPairKey } from "./utils/marketMatcher";
 import { pairRankingScore } from "./utils/pairRanking";
-import type { Market, MarketFilters, MarketMatchMap } from "./types";
+import type { AiPairReview, Market, MarketFilters, MarketMatchMap } from "./types";
 
 const DEFAULT_FILTERS: MarketFilters = {
   endDateMin: "",
   endDateMax: "",
   volumeMin: 0,
   liquidityMin: 0,
-  maxPages: 50,
+  maxPages: 5,
 };
 const EMPTY_MATCHES: MarketMatchMap = {};
 const EMPTY_KEY_SET = new Set<string>();
 
 export default function App() {
-  const { polymarkets, kalshiMarkets, loading, error, lastRefreshed, fromCache, refresh } =
+  const { polymarkets, kalshiMarkets, loading, error, warning, lastRefreshed, fromCache, refresh } =
     useMarkets();
   const [searchQuery, setSearchQuery] = useState("");
   const deferredSearchQuery = useDeferredValue(searchQuery);
@@ -39,7 +39,7 @@ export default function App() {
   });
   const [selectedMarket, setSelectedMarket] = useState<Market | null>(null);
   const { add, remove, isInterested } = useInterestedMarkets();
-  const { pairs, addPair, removePair } = useWhitelistedPairs();
+  const { pairs, addPair, removePair, removePairs } = useWhitelistedPairs();
   const { positions, addPosition, removePosition } = usePositions();
   const [selectedPoly, setSelectedPoly] = useState<Market | null>(null);
   const [selectedKalshi, setSelectedKalshi] = useState<Market | null>(null);
@@ -60,9 +60,11 @@ export default function App() {
 
   function handleWhitelist() {
     if (!effectiveSelectedPoly || !effectiveSelectedKalshi) return;
+    const pairKey = getPairKey(effectiveSelectedPoly.id, effectiveSelectedKalshi.id);
     addPair(
       { id: effectiveSelectedPoly.id, title: effectiveSelectedPoly.title },
       { id: effectiveSelectedKalshi.id, title: effectiveSelectedKalshi.title },
+      whitelistYesMapping(pairReviews[pairKey]?.yesMapping),
     );
     setSelectedPoly(null);
     setSelectedKalshi(null);
@@ -80,21 +82,29 @@ export default function App() {
     }
     return keys;
   }, [pairs]);
+  const filteredPolymarkets = useMemo(
+    () => polymarkets.filter((market) => passesMarketFilters(market, filters)),
+    [filters, polymarkets],
+  );
+  const filteredKalshiMarkets = useMemo(
+    () => kalshiMarkets.filter((market) => passesMarketFilters(market, filters)),
+    [filters, kalshiMarkets],
+  );
   const visiblePolymarkets = useMemo(
     () => allowMultiplePairs
-      ? polymarkets
-      : polymarkets.filter((market) => !whitelistedMarketKeys.has(`polymarket:${market.id}`)),
-    [allowMultiplePairs, polymarkets, whitelistedMarketKeys],
+      ? filteredPolymarkets
+      : filteredPolymarkets.filter((market) => !whitelistedMarketKeys.has(`polymarket:${market.id}`)),
+    [allowMultiplePairs, filteredPolymarkets, whitelistedMarketKeys],
   );
   const visibleKalshiMarkets = useMemo(
     () => allowMultiplePairs
-      ? kalshiMarkets
-      : kalshiMarkets.filter((market) => !whitelistedMarketKeys.has(`kalshi:${market.id}`)),
-    [allowMultiplePairs, kalshiMarkets, whitelistedMarketKeys],
+      ? filteredKalshiMarkets
+      : filteredKalshiMarkets.filter((market) => !whitelistedMarketKeys.has(`kalshi:${market.id}`)),
+    [allowMultiplePairs, filteredKalshiMarkets, whitelistedMarketKeys],
   );
   const discoveredMatches = useMemo(
-    () => findSuggestedMatches(polymarkets, kalshiMarkets),
-    [polymarkets, kalshiMarkets],
+    () => findSuggestedMatches(filteredPolymarkets, filteredKalshiMarkets),
+    [filteredPolymarkets, filteredKalshiMarkets],
   );
   const suggestedMatches = useMemo(
     () =>
@@ -180,13 +190,17 @@ export default function App() {
   ).size;
   const hiddenWhitelistedMarketCount = allowMultiplePairs
     ? 0
-    : polymarkets.length + kalshiMarkets.length - visiblePolymarkets.length - visibleKalshiMarkets.length;
+    : filteredPolymarkets.length + filteredKalshiMarkets.length - visiblePolymarkets.length - visibleKalshiMarkets.length;
   const effectiveSelectedPoly =
-    selectedPoly && (allowMultiplePairs || !whitelistedMarketKeys.has(`polymarket:${selectedPoly.id}`))
+    selectedPoly &&
+    passesMarketFilters(selectedPoly, filters) &&
+    (allowMultiplePairs || !whitelistedMarketKeys.has(`polymarket:${selectedPoly.id}`))
       ? selectedPoly
       : null;
   const effectiveSelectedKalshi =
-    selectedKalshi && (allowMultiplePairs || !whitelistedMarketKeys.has(`kalshi:${selectedKalshi.id}`))
+    selectedKalshi &&
+    passesMarketFilters(selectedKalshi, filters) &&
+    (allowMultiplePairs || !whitelistedMarketKeys.has(`kalshi:${selectedKalshi.id}`))
       ? selectedKalshi
       : null;
 
@@ -197,9 +211,9 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col">
       <header className="border-b border-gray-800 px-6 py-4">
-        <div className="max-w-[1800px] mx-auto flex items-center justify-between">
+        <div className="max-w-[3200px] mx-auto flex items-center justify-between">
           <h1 className="text-xl font-bold tracking-tight">
-            <span className="text-purple-400">Thanos</span>{" "}
+            <span className="text-purple-400">Arbitroly</span>{" "}
             <span className="text-gray-400 font-normal">Arb Market Explorer</span>
           </h1>
           <div className="text-xs text-gray-500">
@@ -212,19 +226,13 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 px-6 py-4 max-w-[1800px] mx-auto w-full space-y-4">
+      <main className="flex-1 px-6 py-4 max-w-[3200px] mx-auto w-full space-y-4">
         <PositionsPanel
           positions={positions}
           onRemove={removePosition}
         />
 
         <BotPanel />
-
-        {error && (
-          <div className="mb-4 p-3 bg-red-900/30 border border-red-700 rounded-lg text-red-300 text-sm">
-            {error}
-          </div>
-        )}
 
         <div className="space-y-3">
           {(pairs.length > 0 || lastRefreshed || loading) && (
@@ -236,6 +244,7 @@ export default function App() {
               selectedKalshi={effectiveSelectedKalshi}
               onWhitelist={handleWhitelist}
               onRemovePair={removePair}
+              onRemovePairs={removePairs}
               onRefreshPairs={refreshPairs}
               pairsRefreshing={pairsRefreshing}
               pairsStreamConnected={pairsStreamConnected}
@@ -243,32 +252,63 @@ export default function App() {
             />
           )}
 
-          <FilterBar
-            filters={filters}
-            onFiltersChange={setFilters}
-            searchQuery={searchQuery}
-            onSearchChange={setSearchQuery}
-            onRefresh={handleRefresh}
-            loading={loading}
-            lastRefreshed={lastRefreshed}
-            fromCache={fromCache}
-            suggestedMatchingEnabled={suggestedMatchingEnabled}
-            onSuggestedMatchingEnabledChange={setSuggestedMatchingEnabled}
-            allowMultiplePairs={allowMultiplePairs}
-            onAllowMultiplePairsChange={setAllowMultiplePairs}
-            hiddenWhitelistedMarketCount={hiddenWhitelistedMarketCount}
-          />
-
-          {!lastRefreshed && !loading && (
-            <div className="flex items-center justify-center h-64 text-gray-500">
-              <div className="text-center">
-                <p className="text-lg mb-2">Click "Refresh" to load markets</p>
-                <p className="text-sm">
-                  Data will be fetched from Polymarket and Kalshi
-                </p>
+          <section className="bg-gray-900 border border-gray-800 rounded-lg overflow-visible">
+            <div className="px-4 py-2.5 border-b border-gray-800 bg-gray-900/50 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3 min-w-0">
+                <h2 className="font-semibold text-white shrink-0">Search Markets</h2>
+                <span className="text-xs text-gray-500">
+                  {polymarkets.length + kalshiMarkets.length > 0
+                    ? marketCountLabel(
+                        filteredPolymarkets.length,
+                        polymarkets.length,
+                        filteredKalshiMarkets.length,
+                        kalshiMarkets.length,
+                      )
+                    : "Polymarket + Kalshi"}
+                </span>
               </div>
             </div>
-          )}
+
+            <div className="px-4 py-3 space-y-3">
+              {error && (
+                <div className="p-3 bg-red-900/30 border border-red-700 rounded-lg text-red-300 text-sm">
+                  {error}
+                </div>
+              )}
+              {warning && (
+                <div className="p-3 bg-yellow-900/30 border border-yellow-700 rounded-lg text-yellow-200 text-sm">
+                  {warning}
+                </div>
+              )}
+
+              <FilterBar
+                filters={filters}
+                onFiltersChange={setFilters}
+                searchQuery={searchQuery}
+                onSearchChange={setSearchQuery}
+                onRefresh={handleRefresh}
+                loading={loading}
+                lastRefreshed={lastRefreshed}
+                fromCache={fromCache}
+                suggestedMatchingEnabled={suggestedMatchingEnabled}
+                onSuggestedMatchingEnabledChange={setSuggestedMatchingEnabled}
+                allowMultiplePairs={allowMultiplePairs}
+                onAllowMultiplePairsChange={setAllowMultiplePairs}
+                hiddenWhitelistedMarketCount={hiddenWhitelistedMarketCount}
+              />
+
+              {!lastRefreshed && !loading && (
+                <div className="flex items-center justify-center h-28 text-gray-500">
+                  <div className="text-center">
+                    <p className="text-sm mb-1">Click "Refresh" to load markets</p>
+                    <p className="text-xs">
+                      Data will be fetched from Polymarket and Kalshi
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
 
         {(lastRefreshed || loading) && (
           <div className="space-y-3">
@@ -278,8 +318,8 @@ export default function App() {
                 AI review keeps all candidates visible and flags the strongest analogs{aiReviewsLoading ? "…" : "."}
               </div>
             )}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div className="bg-gray-900 border border-gray-800 rounded-lg overflow-hidden">
+            <div className="grid min-w-0 grid-cols-1 xl:grid-cols-2 gap-4 2xl:gap-5">
+              <div className="min-w-0 bg-gray-900 border border-gray-800 rounded-lg overflow-hidden">
                 <div className="px-4 py-3 border-b border-gray-800 bg-gray-900/50">
                   <h2 className="font-semibold text-blue-400">Polymarket</h2>
                 </div>
@@ -302,7 +342,7 @@ export default function App() {
                 />
               </div>
 
-              <div className="bg-gray-900 border border-gray-800 rounded-lg overflow-hidden">
+              <div className="min-w-0 bg-gray-900 border border-gray-800 rounded-lg overflow-hidden">
                 <div className="px-4 py-3 border-b border-gray-800 bg-gray-900/50">
                   <h2 className="font-semibold text-green-400">Kalshi</h2>
                 </div>
@@ -331,7 +371,7 @@ export default function App() {
       </main>
 
       <footer className="border-t border-gray-800 px-6 py-3 text-center text-xs text-gray-600">
-        Thanos Arb Explorer — Data from public APIs, live opens require confirmation
+        Arbitroly Arb Explorer — Data from public APIs, live opens require confirmation
       </footer>
 
       {selectedMarket && (
@@ -346,9 +386,13 @@ export default function App() {
           onAddInterested={() => add({ id: selectedMarket.id, source: selectedMarket.source, title: selectedMarket.title })}
           onRemoveInterested={() => remove(selectedMarket.id, selectedMarket.source)}
           onClose={() => setSelectedMarket(null)}
-          onWhitelistPair={(poly, kalshi) => {
+          onWhitelistPair={(poly, kalshi, yesMapping) => {
             setSelectedMarket(null);
-            void addPair({ id: poly.id, title: poly.title }, { id: kalshi.id, title: kalshi.title });
+            void addPair(
+              { id: poly.id, title: poly.title },
+              { id: kalshi.id, title: kalshi.title },
+              whitelistYesMapping(yesMapping),
+            );
           }}
           whitelistedPairIds={whitelistedPairIds}
           whitelistedPairs={pairs}
@@ -356,4 +400,29 @@ export default function App() {
       )}
     </div>
   );
+}
+
+function whitelistYesMapping(yesMapping?: AiPairReview["yesMapping"]): AiPairReview["yesMapping"] {
+  return yesMapping === "kalshi_no" ? "kalshi_no" : "kalshi_yes";
+}
+
+function passesMarketFilters(market: Market, filters: MarketFilters): boolean {
+  const closeDate = market.end_date ? market.end_date.slice(0, 10) : "";
+  if (filters.endDateMin && (!closeDate || closeDate < filters.endDateMin)) return false;
+  if (filters.endDateMax && (!closeDate || closeDate > filters.endDateMax)) return false;
+  if (filters.volumeMin > 0 && market.volume < filters.volumeMin) return false;
+  if (filters.liquidityMin > 0 && market.liquidity < filters.liquidityMin) return false;
+  return true;
+}
+
+function marketCountLabel(
+  visiblePolyCount: number,
+  polyCount: number,
+  visibleKalshiCount: number,
+  kalshiCount: number,
+): string {
+  if (visiblePolyCount === polyCount && visibleKalshiCount === kalshiCount) {
+    return `${polyCount} Poly / ${kalshiCount} Kalshi`;
+  }
+  return `${visiblePolyCount}/${polyCount} Poly / ${visibleKalshiCount}/${kalshiCount} Kalshi`;
 }

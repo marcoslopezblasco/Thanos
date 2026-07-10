@@ -2,7 +2,8 @@ import { startTransition, useCallback, useEffect, useState } from "react";
 import type { WhitelistedPair } from "../types";
 
 const LEGACY_STORAGE_KEY = "thanos-whitelisted-pairs";
-const MIGRATED_KEY = "thanos-whitelisted-pairs:migrated";
+const MIGRATED_KEY = "arbitroly-whitelisted-pairs:migrated";
+const LEGACY_MIGRATED_KEY = "thanos-whitelisted-pairs:migrated";
 
 function readLegacyPairs(): WhitelistedPair[] {
   try {
@@ -29,7 +30,7 @@ export function useWhitelistedPairs() {
 
   useEffect(() => {
     async function load() {
-      if (localStorage.getItem(MIGRATED_KEY) !== "true") {
+      if (localStorage.getItem(MIGRATED_KEY) !== "true" && localStorage.getItem(LEGACY_MIGRATED_KEY) !== "true") {
         const legacy = readLegacyPairs();
         if (legacy.length > 0) {
           await fetch("/api/whitelist/import", {
@@ -46,13 +47,18 @@ export function useWhitelistedPairs() {
   }, [refresh]);
 
   const addPair = useCallback(
-    async (poly: { id: string; title: string }, kalshi: { id: string; title: string }) => {
+    async (
+      poly: { id: string; title: string },
+      kalshi: { id: string; title: string },
+      yesMapping: WhitelistedPair["yesMapping"] = "kalshi_yes",
+    ) => {
       const pair: WhitelistedPair = {
         id: `${poly.id}::${kalshi.id}`,
         polyId: poly.id,
         polyTitle: poly.title,
         kalshiId: kalshi.id,
         kalshiTitle: kalshi.title,
+        yesMapping: yesMapping === "kalshi_no" ? "kalshi_no" : "kalshi_yes",
         addedAt: new Date().toISOString(),
       };
       const res = await fetch("/api/whitelist", {
@@ -76,5 +82,24 @@ export function useWhitelistedPairs() {
     }
   }, [commitPairs]);
 
-  return { pairs, addPair, removePair, refresh };
+  const removePairs = useCallback(async (pairIds: string[]) => {
+    if (pairIds.length === 0) return;
+    const res = await fetch("/api/whitelist/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: pairIds }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      commitPairs(data.pairs ?? []);
+      return;
+    }
+
+    for (const pairId of pairIds) {
+      await fetch(`/api/whitelist/${encodeURIComponent(pairId)}`, { method: "DELETE" }).catch(() => undefined);
+    }
+    await refresh();
+  }, [commitPairs, refresh]);
+
+  return { pairs, addPair, removePair, removePairs, refresh };
 }

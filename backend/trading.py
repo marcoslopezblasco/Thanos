@@ -1,10 +1,8 @@
 import asyncio
-import importlib
-import importlib.machinery
-import importlib.util
 import json
 import os
-import sys
+import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -15,14 +13,75 @@ import httpx
 from pydantic import BaseModel, Field
 
 import kalshi as kalshi_data
-import polymarket as poly_data
+import polymarket_data as poly_data
+from arb_math import poly_fee_per_contract, poly_fee_source
 from market_stream import market_stream
 
-EXECUTION_VERSION = "open-close-v10-live-pair-claim"
+EXECUTION_VERSION = "open-close-polymarket-sdk-v2-buy-sell"
 ExecutionStrategy = Literal["sequential", "concurrent_fok"]
 _POLY_TOKEN_CACHE: dict[tuple[str, str], str] = {}
+_POLY_CLIENT_LOCK = threading.RLock()
+_POLY_CLIENT_CACHE: dict[str, Any] = {"key": None, "client": None}
+_KALSHI_CLIENT_LOCK = threading.RLock()
+_KALSHI_CLIENT: httpx.Client | None = None
 DEFAULT_OPEN_MAX_LEG_SLIPPAGE = Decimal("0.01")
 DEFAULT_OPEN_LIQUIDITY_BUFFER = Decimal("0.85")
+POLY_MIN_MARKET_BUY_DOLLARS = Decimal("1")
+
+
+class RecoverableExecutionMiss(RuntimeError):
+    """Recoverable execution skip that should not trip fatal bot breakers."""
+
+
+class PreTradeOpenMiss(RecoverableExecutionMiss):
+    """Recoverable open skip before either venue receives an order."""
+
+
+class LiquidityMiss(RecoverableExecutionMiss):
+    """Exchange/order-book liquidity vanished before a full paired fill."""
+
+
+class PreTradePriceMoveError(PreTradeOpenMiss):
+    def __init__(
+        self,
+        venue: str,
+        action: str,
+        current_price: Decimal,
+        limit_price: Decimal,
+        *,
+        detail: str = "",
+    ) -> None:
+        message = f"{venue} {action} ask moved to {current_price}, above max {limit_price}"
+        if detail:
+            message = f"{message}. {detail}"
+        super().__init__(message)
+        self.venue = venue
+        self.action = action
+        self.current_price = current_price
+        self.limit_price = limit_price
+
+
+class OneSidedOpenError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        filled_leg: dict[str, Any],
+        missing_leg: dict[str, Any],
+        unwind: dict[str, Any],
+    ) -> None:
+        super().__init__(message)
+        self.filled_leg = filled_leg
+        self.missing_leg = missing_leg
+        self.unwind = unwind
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "message": str(self),
+            "filledLeg": self.filled_leg,
+            "missingLeg": self.missing_leg,
+            "unwind": self.unwind,
+        }
 
 
 class OpenTradeRequest(BaseModel):
@@ -40,6 +99,11 @@ class OpenTradeRequest(BaseModel):
     max_leg_slippage: Decimal = Field(default=DEFAULT_OPEN_MAX_LEG_SLIPPAGE, ge=0, le=Decimal("0.5"))
     liquidity_buffer: Decimal = Field(default=DEFAULT_OPEN_LIQUIDITY_BUFFER, ge=Decimal("0.1"), le=Decimal("1"))
     allow_shrink: bool = False
+    poly_fee: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("1"))
+    kalshi_fee: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("1"))
+    min_net_edge: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("1"))
+    skip_liquidity_guard: bool = False
+    allow_edge_aware_caps: bool = False
 
 
 class CloseTradeRequest(BaseModel):
@@ -56,6 +120,18 @@ class CloseTradeRequest(BaseModel):
     execution_strategy: ExecutionStrategy = "sequential"
 
 
+class CounterpartFillRequest(BaseModel):
+    poly_id: str
+    kalshi_id: str
+    poly_action: Literal["YES", "NO"]
+    kalshi_action: Literal["YES", "NO"]
+    missing_venue: Literal["polymarket", "kalshi"]
+    contracts: Decimal = Field(gt=0)
+    max_poly_price: Decimal = Field(gt=0, lt=1)
+    max_kalshi_price: Decimal = Field(gt=0, lt=1)
+    market_data_max_age_ms: int = Field(default=1000, ge=100, le=60_000)
+
+
 def _money(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.000001"))
 
@@ -64,44 +140,137 @@ def _count(value: Decimal) -> Decimal:
     return value.quantize(Decimal("1"), rounding=ROUND_DOWN)
 
 
+def _ceil_count(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("1"), rounding=ROUND_CEILING)
+
+
 def _price(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.0001"))
 
 
-async def execute_open_trade(req: OpenTradeRequest) -> dict:
-    requested_contracts = _count(req.contracts)
-    poly_markets, kalshi_markets = await _fresh_pair_markets(
-        req.poly_id,
-        req.kalshi_id,
-        req.market_data_max_age_ms,
-    )
-    if not poly_markets:
-        raise ValueError(f"Polymarket market not found: {req.poly_id}")
-    if not kalshi_markets:
-        raise ValueError(f"Kalshi market not found: {req.kalshi_id}")
-    guarded_req, liquidity_guard = await _guard_open_trade_liquidity(req, poly_markets[0], kalshi_markets[0])
+def _elapsed_ms(start: float) -> float:
+    return round((time.perf_counter() - start) * 1000, 3)
+
+
+def _finish_timing(timing: dict[str, Any], started_at: float) -> dict[str, Any]:
+    finished = dict(timing)
+    finished["totalMs"] = _elapsed_ms(started_at)
+    return finished
+
+
+def _attach_timing(exc: Exception, timing: dict[str, Any]) -> Exception:
     try:
-        result = await asyncio.to_thread(_execute_open_trade_sync, guarded_req, poly_markets[0], kalshi_markets[0])
+        setattr(exc, "timing", dict(timing))
+    except Exception:
+        pass
+    return exc
+
+
+def _timed_call(fn, *args, **kwargs) -> tuple[Any, float]:
+    started_at = time.perf_counter()
+    try:
+        return fn(*args, **kwargs), _elapsed_ms(started_at)
     except Exception as exc:
-        if not _can_retry_open_after_liquidity_rejection(exc, guarded_req):
-            raise
-        retry_req, retry_guard = await _build_liquidity_retry_request(guarded_req, poly_markets[0], kalshi_markets[0])
+        _attach_timing(exc, {"callMs": _elapsed_ms(started_at)})
+        raise
+
+
+def min_poly_market_buy_contracts(poly_price: Decimal | float | str) -> Decimal:
+    price = Decimal(str(poly_price or "0"))
+    if price <= 0:
+        return Decimal("1")
+    return _ceil_count(POLY_MIN_MARKET_BUY_DOLLARS / price)
+
+
+def _poly_minimum_message(contracts: Decimal, poly_ask: Decimal, min_contracts: Decimal) -> str:
+    poly_spend = _money(contracts * poly_ask)
+    min_total = _money(min_contracts * poly_ask)
+    return (
+        f"Polymarket market buy notional {poly_spend} is below the $1 minimum. "
+        f"At the current Polymarket ask {poly_ask}, use at least {min_contracts} contracts "
+        f"(about ${min_total} on the Polymarket leg)."
+    )
+
+
+async def execute_open_trade(req: OpenTradeRequest) -> dict:
+    started_at = time.perf_counter()
+    timing: dict[str, Any] = {
+        "executionStrategy": req.execution_strategy,
+        "skipLiquidityGuard": bool(req.skip_liquidity_guard),
+        "allowEdgeAwareCaps": bool(req.allow_edge_aware_caps),
+        "retried": False,
+    }
+    requested_contracts = _count(req.contracts)
+    try:
+        fetch_started = time.perf_counter()
+        poly_markets, kalshi_markets = await _fresh_pair_markets(
+            req.poly_id,
+            req.kalshi_id,
+            req.market_data_max_age_ms,
+        )
+        timing["freshMarketFetchMs"] = _elapsed_ms(fetch_started)
+        if not poly_markets:
+            raise ValueError(f"Polymarket market not found: {req.poly_id}")
+        if not kalshi_markets:
+            raise ValueError(f"Kalshi market not found: {req.kalshi_id}")
+        guarded_req = req
+        liquidity_guard = None
+        if not req.skip_liquidity_guard:
+            guard_started = time.perf_counter()
+            guarded_req, liquidity_guard = await _guard_open_trade_liquidity(req, poly_markets[0], kalshi_markets[0])
+            timing["liquidityGuardMs"] = _elapsed_ms(guard_started)
+        else:
+            timing["liquidityGuardMs"] = 0.0
+        cap_started = time.perf_counter()
+        guarded_req, cap_guard = _apply_edge_aware_open_caps(guarded_req, poly_markets[0], kalshi_markets[0])
+        timing["edgeAwareCapsMs"] = _elapsed_ms(cap_started)
+        timing["edgeAwareCapsAdjusted"] = bool(cap_guard)
+        if cap_guard:
+            liquidity_guard = {
+                **(liquidity_guard or {}),
+                "edgeAwareCaps": cap_guard,
+            }
         try:
-            result = await asyncio.to_thread(_execute_open_trade_sync, retry_req, poly_markets[0], kalshi_markets[0])
-        except Exception as retry_exc:
-            raise RuntimeError(f"{exc}. Smaller retry also failed: {retry_exc}") from retry_exc
-        liquidity_guard = {
-            **(liquidity_guard or {}),
-            "retry": retry_guard,
-        }
-    filled_contracts = _count(Decimal(str(result.get("contracts") or "0")))
-    remaining_contracts = max(Decimal("0"), requested_contracts - filled_contracts)
-    result["requested_contracts"] = str(requested_contracts)
-    result["remaining_contracts"] = str(remaining_contracts)
-    result["shrink_applied"] = remaining_contracts > 0
-    if liquidity_guard:
-        result["liquidity_guard"] = liquidity_guard
-    return result
+            execute_started = time.perf_counter()
+            result = await asyncio.to_thread(_execute_open_trade_sync, guarded_req, poly_markets[0], kalshi_markets[0])
+            timing["executeOpenMs"] = _elapsed_ms(execute_started)
+        except Exception as exc:
+            timing["executeOpenMs"] = _elapsed_ms(execute_started)
+            if isinstance(getattr(exc, "timing", None), dict):
+                timing.update(getattr(exc, "timing"))
+            if not _can_retry_open_after_liquidity_rejection(exc, guarded_req):
+                raise
+            timing["retried"] = True
+            timing["initialOpenError"] = str(exc)
+            retry_started = time.perf_counter()
+            retry_req, retry_guard = await _build_liquidity_retry_request(guarded_req, poly_markets[0], kalshi_markets[0])
+            try:
+                result = await asyncio.to_thread(_execute_open_trade_sync, retry_req, poly_markets[0], kalshi_markets[0])
+            except Exception as retry_exc:
+                timing["retryMs"] = _elapsed_ms(retry_started)
+                if isinstance(getattr(retry_exc, "timing", None), dict):
+                    timing.update({f"retry{key[0].upper()}{key[1:]}": value for key, value in getattr(retry_exc, "timing").items()})
+                raise RuntimeError(f"{exc}. Smaller retry also failed: {retry_exc}") from retry_exc
+            timing["retryMs"] = _elapsed_ms(retry_started)
+            liquidity_guard = {
+                **(liquidity_guard or {}),
+                "retry": retry_guard,
+            }
+        filled_contracts = _count(Decimal(str(result.get("contracts") or "0")))
+        remaining_contracts = max(Decimal("0"), requested_contracts - filled_contracts)
+        result["requested_contracts"] = str(requested_contracts)
+        result["remaining_contracts"] = str(remaining_contracts)
+        result["shrink_applied"] = remaining_contracts > 0
+        if liquidity_guard:
+            result["liquidity_guard"] = liquidity_guard
+        sync_timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
+        result["timing"] = _finish_timing({**timing, **sync_timing}, started_at)
+        return result
+    except Exception as exc:
+        if isinstance(getattr(exc, "timing", None), dict):
+            timing.update(getattr(exc, "timing"))
+        _attach_timing(exc, _finish_timing(timing, started_at))
+        raise
 
 
 async def execute_close_trade(req: CloseTradeRequest) -> dict:
@@ -117,7 +286,110 @@ async def execute_close_trade(req: CloseTradeRequest) -> dict:
     return await asyncio.to_thread(_execute_close_trade_sync, req, poly_markets[0], kalshi_markets[0])
 
 
+async def execute_counterpart_fill(req: CounterpartFillRequest) -> dict:
+    poly_markets, kalshi_markets = await _fresh_pair_markets(
+        req.poly_id,
+        req.kalshi_id,
+        req.market_data_max_age_ms,
+    )
+    if not poly_markets:
+        raise ValueError(f"Polymarket market not found: {req.poly_id}")
+    if not kalshi_markets:
+        raise ValueError(f"Kalshi market not found: {req.kalshi_id}")
+    return await asyncio.to_thread(_execute_counterpart_fill_sync, req, poly_markets[0], kalshi_markets[0])
+
+
+def _apply_edge_aware_open_caps(
+    req: OpenTradeRequest,
+    poly_market: dict,
+    kalshi_market: dict,
+) -> tuple[OpenTradeRequest, dict[str, Any] | None]:
+    if not req.allow_edge_aware_caps:
+        return req, None
+
+    contracts = _count(req.contracts)
+    poly_ask = _side_ask(poly_market, req.poly_action)
+    kalshi_ask = _side_ask(kalshi_market, req.kalshi_action)
+    if poly_ask <= 0 or kalshi_ask <= 0:
+        return req, None
+
+    poly_moved = poly_ask > req.max_poly_price
+    kalshi_moved = kalshi_ask > req.max_kalshi_price
+    if not poly_moved and not kalshi_moved:
+        return req, None
+
+    max_poly_edge_price = req.max_poly_price + req.max_leg_slippage
+    max_kalshi_edge_price = req.max_kalshi_price + req.max_leg_slippage
+    if poly_ask >= Decimal("1") or kalshi_ask >= Decimal("1"):
+        raise PreTradeOpenMiss(
+            "Live ask moved before entry and cannot be used as an edge-aware cap: "
+            f"Polymarket {req.poly_action} {poly_ask}, Kalshi {req.kalshi_action} {kalshi_ask}."
+        )
+    if poly_ask > max_poly_edge_price:
+        raise PreTradePriceMoveError(
+            "Polymarket",
+            req.poly_action,
+            poly_ask,
+            req.max_poly_price,
+            detail=f"Move exceeds max slippage cap {max_poly_edge_price}.",
+        )
+    if kalshi_ask > max_kalshi_edge_price:
+        raise PreTradePriceMoveError(
+            "Kalshi",
+            req.kalshi_action,
+            kalshi_ask,
+            req.max_kalshi_price,
+            detail=f"Move exceeds max slippage cap {max_kalshi_edge_price}.",
+        )
+
+    poly_fee_amount = Decimal(str(poly_fee_per_contract(float(poly_ask), float(req.poly_fee), poly_market)))
+    poly_fees = contracts * poly_fee_amount
+    kalshi_fees = contracts * req.kalshi_fee * kalshi_ask * (Decimal("1") - kalshi_ask)
+    total_cost = (contracts * poly_ask) + poly_fees + (contracts * kalshi_ask) + kalshi_fees
+    net_edge = ((contracts - total_cost) / contracts) if contracts > 0 else Decimal("-1")
+    gross_edge = Decimal("1") - poly_ask - kalshi_ask
+    if net_edge < req.min_net_edge:
+        details = (
+            f"Fresh net edge {(net_edge * 100):.2f}% is below "
+            f"threshold {(req.min_net_edge * 100):.2f}%."
+        )
+        if kalshi_moved:
+            raise PreTradePriceMoveError("Kalshi", req.kalshi_action, kalshi_ask, req.max_kalshi_price, detail=details)
+        raise PreTradePriceMoveError("Polymarket", req.poly_action, poly_ask, req.max_poly_price, detail=details)
+
+    adjusted = req.model_copy(
+        update={
+            "max_poly_price": poly_ask,
+            "max_kalshi_price": kalshi_ask,
+            "max_total_cost": _money(total_cost),
+        }
+    )
+    return adjusted, {
+        "reason": "edge_aware_cap_adjustment",
+        "contracts": str(contracts),
+        "polyAction": req.poly_action,
+        "kalshiAction": req.kalshi_action,
+        "previousMaxPolyPrice": str(req.max_poly_price),
+        "previousMaxKalshiPrice": str(req.max_kalshi_price),
+        "adjustedMaxPolyPrice": str(poly_ask),
+        "adjustedMaxKalshiPrice": str(kalshi_ask),
+        "previousMaxTotalCost": str(req.max_total_cost),
+        "adjustedMaxTotalCost": str(_money(total_cost)),
+        "grossEdge": str(gross_edge),
+        "netEdge": str(net_edge),
+        "minNetEdge": str(req.min_net_edge),
+        "maxLegSlippage": str(req.max_leg_slippage),
+        "polyFeePerContract": str(poly_fee_amount),
+        "polyFeeSource": poly_fee_source(poly_market),
+    }
+
+
 def _execute_open_trade_sync(req: OpenTradeRequest, poly_market: dict, kalshi_market: dict) -> dict:
+    sync_started = time.perf_counter()
+    validation_started = time.perf_counter()
+    timing: dict[str, Any] = {
+        "executionStrategy": req.execution_strategy,
+    }
     _remember_poly_market_tokens(poly_market)
     contracts = _count(req.contracts)
     if contracts <= 0:
@@ -130,69 +402,42 @@ def _execute_open_trade_sync(req: OpenTradeRequest, poly_market: dict, kalshi_ma
     if kalshi_ask <= 0:
         raise ValueError(f"Kalshi {req.kalshi_action} ask is unavailable")
     if poly_ask > req.max_poly_price:
-        raise ValueError(f"Polymarket {req.poly_action} ask moved to {poly_ask}, above max {req.max_poly_price}")
+        raise PreTradePriceMoveError("Polymarket", req.poly_action, poly_ask, req.max_poly_price)
     if kalshi_ask > req.max_kalshi_price:
-        raise ValueError(f"Kalshi {req.kalshi_action} ask moved to {kalshi_ask}, above max {req.max_kalshi_price}")
+        raise PreTradePriceMoveError("Kalshi", req.kalshi_action, kalshi_ask, req.max_kalshi_price)
 
     poly_spend = _money(contracts * poly_ask)
     kalshi_spend = _money(contracts * kalshi_ask)
     total_spend = poly_spend + kalshi_spend
+    min_poly_contracts = min_poly_market_buy_contracts(poly_ask)
+    if contracts < min_poly_contracts or poly_spend < POLY_MIN_MARKET_BUY_DOLLARS:
+        raise ValueError(_poly_minimum_message(contracts, poly_ask, min_poly_contracts))
     if total_spend > req.max_total_cost:
         raise ValueError(f"Current gross spend {total_spend} exceeds max {req.max_total_cost}")
-    if poly_spend < Decimal("1.00"):
-        min_contracts = (Decimal("1.00") / poly_ask).to_integral_value(rounding=ROUND_CEILING)
-        min_total = _money(min_contracts * (poly_ask + kalshi_ask))
-        raise ValueError(
-            f"Minimum for this pair is {min_contracts} contracts, "
-            f"about ${min_total} total at current prices before fees. "
-            f"Polymarket marketable orders require at least about $1.00; "
-            f"this leg is only ${poly_spend}."
-        )
 
     max_poly_spend = _money(req.max_total_cost - kalshi_spend)
     if max_poly_spend < poly_spend:
         raise ValueError(f"Polymarket spend cap {max_poly_spend} is below required spend {poly_spend}")
 
     first_venue = _resolve_first_venue(req.first_venue, poly_market, kalshi_market)
+    timing["firstVenue"] = first_venue
+    timing["preSubmitValidationMs"] = _elapsed_ms(validation_started)
 
     if req.execution_strategy == "concurrent_fok":
-        poly_result, kalshi_result = _execute_concurrent_open(
+        poly_result, kalshi_result, concurrent_timing = _execute_concurrent_open(
             req,
             contracts,
             poly_spend,
             poly_ask,
+            kalshi_spend,
+            kalshi_ask,
             max_poly_spend,
         )
         first_venue = "concurrent_fok"
+        timing["firstVenue"] = first_venue
+        timing.update(concurrent_timing)
     elif first_venue == "polymarket":
-        poly_result = _place_poly_buy(
-            req.poly_id,
-            req.poly_action,
-            contracts,
-            poly_spend,
-            poly_ask,
-            max_poly_spend,
-        )
-        try:
-            kalshi_result = _place_kalshi_buy(
-                req.kalshi_id,
-                req.kalshi_action,
-                contracts,
-                req.max_kalshi_price,
-            )
-        except Exception as exc:
-            unwind = _try_unwind_poly(req.poly_id, req.poly_action, contracts)
-            raise RuntimeError(
-                f"Kalshi leg failed after Polymarket fill: {exc}. "
-                f"Polymarket unwind attempted: {unwind}"
-            ) from exc
-    else:
-        kalshi_result = _place_kalshi_buy(
-            req.kalshi_id,
-            req.kalshi_action,
-            contracts,
-            req.max_kalshi_price,
-        )
+        order_started = time.perf_counter()
         try:
             poly_result = _place_poly_buy(
                 req.poly_id,
@@ -203,11 +448,124 @@ def _execute_open_trade_sync(req: OpenTradeRequest, poly_market: dict, kalshi_ma
                 max_poly_spend,
             )
         except Exception as exc:
+            timing["polyOrderMs"] = _elapsed_ms(order_started)
+            timing["syncTotalMs"] = _elapsed_ms(sync_started)
+            _attach_timing(exc, timing)
+            raise
+        timing["polyOrderMs"] = _elapsed_ms(order_started)
+
+        order_started = time.perf_counter()
+        try:
+            kalshi_result = _place_kalshi_buy(
+                req.kalshi_id,
+                req.kalshi_action,
+                contracts,
+                req.max_kalshi_price,
+            )
+        except Exception as exc:
+            timing["kalshiOrderMs"] = _elapsed_ms(order_started)
+            timing["syncTotalMs"] = _elapsed_ms(sync_started)
+            _attach_timing(exc, timing)
+            unwind = _try_unwind_poly(req.poly_id, req.poly_action, contracts)
+            message = (
+                f"Kalshi leg failed after Polymarket fill: {exc}. "
+                f"Polymarket unwind attempted: {unwind}"
+            )
+            if not unwind.get("ok"):
+                error = OneSidedOpenError(
+                    message,
+                    filled_leg=_open_leg(
+                        "polymarket",
+                        req.poly_id,
+                        req.poly_action,
+                        contracts,
+                        poly_ask,
+                        poly_spend,
+                        poly_result,
+                    ),
+                    missing_leg=_open_leg(
+                        "kalshi",
+                        req.kalshi_id,
+                        req.kalshi_action,
+                        contracts,
+                        kalshi_ask,
+                        kalshi_spend,
+                        {"error": str(exc)},
+                    ),
+                    unwind=unwind,
+                )
+                _attach_timing(error, timing)
+                raise error from exc
+            error = RuntimeError(message)
+            _attach_timing(error, timing)
+            raise error from exc
+        timing["kalshiOrderMs"] = _elapsed_ms(order_started)
+    else:
+        order_started = time.perf_counter()
+        try:
+            kalshi_result = _place_kalshi_buy(
+                req.kalshi_id,
+                req.kalshi_action,
+                contracts,
+                req.max_kalshi_price,
+            )
+        except Exception as exc:
+            timing["kalshiOrderMs"] = _elapsed_ms(order_started)
+            timing["syncTotalMs"] = _elapsed_ms(sync_started)
+            _attach_timing(exc, timing)
+            raise
+        timing["kalshiOrderMs"] = _elapsed_ms(order_started)
+
+        order_started = time.perf_counter()
+        try:
+            poly_result = _place_poly_buy(
+                req.poly_id,
+                req.poly_action,
+                contracts,
+                poly_spend,
+                poly_ask,
+                max_poly_spend,
+            )
+        except Exception as exc:
+            timing["polyOrderMs"] = _elapsed_ms(order_started)
+            timing["syncTotalMs"] = _elapsed_ms(sync_started)
+            _attach_timing(exc, timing)
             unwind = _try_unwind_kalshi(req.kalshi_id, req.kalshi_action, contracts)
-            raise RuntimeError(
+            message = (
                 f"Polymarket leg failed after Kalshi fill: {exc}. "
                 f"Kalshi unwind attempted: {unwind}"
-            ) from exc
+            )
+            if not unwind.get("ok"):
+                error = OneSidedOpenError(
+                    message,
+                    filled_leg=_open_leg(
+                        "kalshi",
+                        req.kalshi_id,
+                        req.kalshi_action,
+                        contracts,
+                        kalshi_ask,
+                        kalshi_spend,
+                        kalshi_result,
+                    ),
+                    missing_leg=_open_leg(
+                        "polymarket",
+                        req.poly_id,
+                        req.poly_action,
+                        contracts,
+                        poly_ask,
+                        poly_spend,
+                        {"error": str(exc)},
+                    ),
+                    unwind=unwind,
+                )
+                _attach_timing(error, timing)
+                raise error from exc
+            error = RuntimeError(message)
+            _attach_timing(error, timing)
+            raise error from exc
+        timing["polyOrderMs"] = _elapsed_ms(order_started)
+
+    timing["syncTotalMs"] = _elapsed_ms(sync_started)
 
     return {
         "status": "opened",
@@ -229,6 +587,7 @@ def _execute_open_trade_sync(req: OpenTradeRequest, poly_market: dict, kalshi_ma
             "order": kalshi_result,
         },
         "gross_spend": str(total_spend),
+        "timing": timing,
     }
 
 
@@ -296,6 +655,94 @@ def _execute_close_trade_sync(req: CloseTradeRequest, poly_market: dict, kalshi_
     }
 
 
+def _execute_counterpart_fill_sync(req: CounterpartFillRequest, poly_market: dict, kalshi_market: dict) -> dict:
+    _remember_poly_market_tokens(poly_market)
+    contracts = _count(req.contracts)
+    if contracts <= 0:
+        raise ValueError("Counterpart size rounds below 1 whole contract")
+
+    if req.missing_venue == "polymarket":
+        poly_ask = _side_ask(poly_market, req.poly_action)
+        if poly_ask <= 0:
+            raise ValueError(f"Polymarket {req.poly_action} ask is unavailable")
+        if poly_ask > req.max_poly_price:
+            raise PreTradePriceMoveError("Polymarket", req.poly_action, poly_ask, req.max_poly_price)
+        poly_spend = _money(contracts * poly_ask)
+        min_poly_contracts = min_poly_market_buy_contracts(poly_ask)
+        if contracts < min_poly_contracts or poly_spend < POLY_MIN_MARKET_BUY_DOLLARS:
+            raise ValueError(_poly_minimum_message(contracts, poly_ask, min_poly_contracts))
+        max_poly_spend = _money(contracts * req.max_poly_price)
+        poly_result = _place_poly_buy(
+            req.poly_id,
+            req.poly_action,
+            contracts,
+            poly_spend,
+            poly_ask,
+            max_poly_spend,
+        )
+        return {
+            "status": "counterpart_filled",
+            "execution_version": EXECUTION_VERSION,
+            "missing_venue": "polymarket",
+            "contracts": str(contracts),
+            "poly": {
+                "market_id": req.poly_id,
+                "action": req.poly_action,
+                "price": str(poly_ask),
+                "spend": str(poly_spend),
+                "order": poly_result,
+            },
+            "gross_spend": str(poly_spend),
+        }
+
+    kalshi_ask = _side_ask(kalshi_market, req.kalshi_action)
+    if kalshi_ask <= 0:
+        raise ValueError(f"Kalshi {req.kalshi_action} ask is unavailable")
+    if kalshi_ask > req.max_kalshi_price:
+        raise PreTradePriceMoveError("Kalshi", req.kalshi_action, kalshi_ask, req.max_kalshi_price)
+    kalshi_spend = _money(contracts * kalshi_ask)
+    kalshi_result = _place_kalshi_buy(
+        req.kalshi_id,
+        req.kalshi_action,
+        contracts,
+        req.max_kalshi_price,
+    )
+    return {
+        "status": "counterpart_filled",
+        "execution_version": EXECUTION_VERSION,
+        "missing_venue": "kalshi",
+        "contracts": str(contracts),
+        "kalshi": {
+            "ticker": req.kalshi_id,
+            "action": req.kalshi_action,
+            "price": str(kalshi_ask),
+            "spend": str(kalshi_spend),
+            "order": kalshi_result,
+        },
+        "gross_spend": str(kalshi_spend),
+    }
+
+
+def _open_leg(
+    venue: str,
+    market_id: str,
+    action: str,
+    contracts: Decimal,
+    price: Decimal,
+    spend: Decimal,
+    order: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "venue": venue,
+        "marketId": market_id,
+        "action": action,
+        "contracts": str(contracts),
+        "price": str(price),
+        "spend": str(spend),
+        "order": order,
+    }
+
+
 def _resolve_first_venue(first_venue: str, poly_market: dict, kalshi_market: dict) -> str:
     if first_venue in ("polymarket", "kalshi"):
         return first_venue
@@ -326,26 +773,32 @@ async def _guard_open_trade_liquidity(
     kalshi_market: dict,
 ) -> tuple[OpenTradeRequest, dict[str, Any] | None]:
     requested_contracts = _count(req.contracts)
-    direction = _direction_from_actions(req.poly_action, req.kalshi_action)
-    if not direction or requested_contracts <= 0:
+    direction_info = _direction_from_actions(req.poly_action, req.kalshi_action)
+    if not direction_info or requested_contracts <= 0:
         return req, None
+    direction, yes_mapping = direction_info
 
     depth = await market_stream.analyse_depth(
         req.poly_id,
         req.kalshi_id,
-        edge_threshold=0,
+        edge_threshold=float(req.min_net_edge),
         max_leg_slippage=float(req.max_leg_slippage),
         max_bet_dollars=float(req.max_total_cost / req.liquidity_buffer),
+        poly_fee=float(req.poly_fee),
+        kalshi_fee=float(req.kalshi_fee),
+        yes_mapping=yes_mapping,
     )
     direction_depth = depth.get(direction) or {}
     max_shares = Decimal(str(direction_depth.get("max_shares") or "0"))
     fresh_whole_contracts = _count(max_shares)
     buffered_contracts = _count(max_shares * req.liquidity_buffer)
     poly_ask = _side_ask(poly_market, req.poly_action)
-    min_poly_contracts = _min_poly_contracts(poly_ask)
+    min_poly_contracts = min_poly_market_buy_contracts(poly_ask)
+    poly_fee_source_value = str(depth.get("poly_fee_source") or poly_fee_source(poly_market))
 
     guard = {
         "direction": direction,
+        "yesMapping": yes_mapping,
         "source": depth.get("source", ""),
         "requestedContracts": str(requested_contracts),
         "freshWholeContracts": str(fresh_whole_contracts),
@@ -353,7 +806,18 @@ async def _guard_open_trade_liquidity(
         "liquidityBuffer": str(req.liquidity_buffer),
         "maxLegSlippage": str(req.max_leg_slippage),
         "minPolyContracts": str(min_poly_contracts),
+        "polyFee": str(req.poly_fee),
+        "polyFeeSource": poly_fee_source_value,
+        "kalshiFee": str(req.kalshi_fee),
+        "minNetEdge": str(req.min_net_edge),
+        "feeAdjusted": bool(
+            req.poly_fee > 0 or req.kalshi_fee > 0 or poly_fee_source_value != "fallback"
+        ),
     }
+
+    if poly_ask > 0 and requested_contracts < min_poly_contracts:
+        guard["reason"] = "below_polymarket_minimum"
+        raise ValueError(_poly_minimum_message(requested_contracts, poly_ask, min_poly_contracts))
 
     if fresh_whole_contracts < requested_contracts:
         guard["reason"] = "fresh_depth_below_requested"
@@ -371,43 +835,32 @@ async def _guard_open_trade_liquidity(
 
     adjusted_contracts = min(requested_contracts, buffered_contracts)
     if adjusted_contracts < min_poly_contracts:
-        raise ValueError(
+        raise LiquidityMiss(
             "Fresh order-book depth is too thin after the volatility buffer: "
-            f"buffered executable size is {buffered_contracts} contracts, but this Polymarket leg needs "
-            f"at least {min_poly_contracts} contracts to satisfy the minimum market-order spend."
+            f"buffered executable size is {buffered_contracts} contracts, "
+            f"below the Polymarket $1 minimum of {min_poly_contracts} contracts."
         )
 
     guard["adjustedContracts"] = str(adjusted_contracts)
     return req.copy(update={"contracts": adjusted_contracts}), guard
 
 
-def _direction_from_actions(poly_action: str, kalshi_action: str) -> str | None:
+def _direction_from_actions(poly_action: str, kalshi_action: str) -> tuple[str, str] | None:
     if poly_action == "YES" and kalshi_action == "NO":
-        return "A"
+        return "A", "kalshi_yes"
     if poly_action == "NO" and kalshi_action == "YES":
-        return "B"
+        return "B", "kalshi_yes"
+    if poly_action == "YES" and kalshi_action == "YES":
+        return "A", "kalshi_no"
+    if poly_action == "NO" and kalshi_action == "NO":
+        return "B", "kalshi_no"
     return None
-
-
-def _min_poly_contracts(poly_ask: Decimal) -> Decimal:
-    if poly_ask <= 0:
-        return Decimal("Infinity")
-    return (Decimal("1.00") / poly_ask).to_integral_value(rounding=ROUND_CEILING)
 
 
 def _can_retry_open_after_liquidity_rejection(exc: Exception, req: OpenTradeRequest) -> bool:
     if not req.allow_shrink:
         return False
-    message = str(exc).lower()
-    if "after" in message or "unwind" in message or "concurrent open failed" in message:
-        return False
-    return (
-        "resting volume" in message
-        or "insufficient liquidity" in message
-        or "insufficient depth" in message
-        or "fill_or_kill" in message
-        or "fok" in message
-    )
+    return isinstance(exc, LiquidityMiss)
 
 
 async def _build_liquidity_retry_request(
@@ -416,15 +869,14 @@ async def _build_liquidity_retry_request(
     kalshi_market: dict,
 ) -> tuple[OpenTradeRequest, dict[str, Any]]:
     current_contracts = _count(req.contracts)
-    poly_ask = _side_ask(poly_market, req.poly_action)
-    min_poly_contracts = _min_poly_contracts(poly_ask)
+    min_poly_contracts = min_poly_market_buy_contracts(_side_ask(poly_market, req.poly_action))
     retry_contracts = current_contracts - Decimal("1")
     if retry_contracts < min_poly_contracts:
-        raise ValueError(
-            "FOK liquidity vanished and the next smaller size would be below the Polymarket minimum "
-            f"of {min_poly_contracts} contracts."
+        raise LiquidityMiss(
+            "FOK liquidity vanished and the next smaller size would be below "
+            f"the Polymarket $1 minimum of {min_poly_contracts} contracts."
         )
-    retry_base = req.copy(update={"contracts": retry_contracts})
+    retry_base = req.model_copy(update={"contracts": retry_contracts})
     guarded_retry, retry_guard = await _guard_open_trade_liquidity(retry_base, poly_market, kalshi_market)
     retry_guard = dict(retry_guard or {})
     retry_guard["retryFromContracts"] = str(current_contracts)
@@ -488,32 +940,44 @@ def _remember_poly_market_tokens(market: dict) -> None:
         _POLY_TOKEN_CACHE[(market_id, "NO")] = str(market["no_token_id"])
 
 
-def _poly_sdk():
-    existing = sys.modules.get("polymarket")
-    if existing is not None and hasattr(existing, "SecureClient"):
-        return existing
-
-    backend_dir = os.path.normcase(os.path.abspath(os.path.dirname(__file__)))
-    search_paths = [
-        path for path in sys.path
-        if os.path.normcase(os.path.abspath(path or os.getcwd())) != backend_dir
-    ]
-    spec = importlib.machinery.PathFinder.find_spec("polymarket", search_paths)
-    if not spec or not spec.loader:
-        raise RuntimeError("official polymarket-client package is not installed")
-
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["polymarket"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 def _poly_credentials() -> tuple[str, str | None]:
     private_key = os.getenv("POLYMARKET_PRIVATE_KEY", "").strip()
     wallet = os.getenv("POLYMARKET_FUNDER_ADDRESS", "").strip() or None
     if not private_key:
         raise RuntimeError("POLYMARKET_PRIVATE_KEY is not configured")
     return private_key, wallet
+
+
+def _poly_secure_client():
+    try:
+        from polymarket import SecureClient
+        from polymarket.models.clob import ApiKeyCreds
+    except Exception as exc:
+        raise RuntimeError("polymarket-client>=0.1.0b12 is not installed") from exc
+
+    private_key, wallet = _poly_credentials()
+    api_key = os.getenv("POLYMARKET_CLOB_API_KEY") or os.getenv("POLYMARKET_API_KEY")
+    secret = os.getenv("POLYMARKET_CLOB_SECRET") or os.getenv("POLYMARKET_SECRET")
+    passphrase = os.getenv("POLYMARKET_CLOB_PASSPHRASE") or os.getenv("POLYMARKET_PASSPHRASE")
+    credentials = None
+    if api_key and secret and passphrase:
+        credentials = ApiKeyCreds(apiKey=api_key, secret=secret, passphrase=passphrase)
+    cache_key = (private_key, wallet, api_key or "", secret or "", passphrase or "")
+    with _POLY_CLIENT_LOCK:
+        if _POLY_CLIENT_CACHE.get("key") != cache_key or _POLY_CLIENT_CACHE.get("client") is None:
+            old_client = _POLY_CLIENT_CACHE.get("client")
+            if old_client is not None:
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+            _POLY_CLIENT_CACHE["key"] = cache_key
+            _POLY_CLIENT_CACHE["client"] = SecureClient.create(
+                private_key=private_key,
+                wallet=wallet,
+                credentials=credentials,
+            )
+        return _POLY_CLIENT_CACHE["client"]
 
 
 def _poly_token_id(market_id: str, action: str) -> str:
@@ -543,11 +1007,16 @@ def _execute_concurrent_open(
     contracts: Decimal,
     poly_spend: Decimal,
     poly_ask: Decimal,
+    kalshi_spend: Decimal,
+    kalshi_ask: Decimal,
     max_poly_spend: Decimal,
-) -> tuple[dict, dict]:
+) -> tuple[dict, dict, dict[str, Any]]:
+    concurrent_started = time.perf_counter()
+    timings: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = {
             "poly": executor.submit(
+                _timed_call,
                 _place_poly_buy,
                 req.poly_id,
                 req.poly_action,
@@ -557,6 +1026,7 @@ def _execute_concurrent_open(
                 max_poly_spend,
             ),
             "kalshi": executor.submit(
+                _timed_call,
                 _place_kalshi_buy,
                 req.kalshi_id,
                 req.kalshi_action,
@@ -568,9 +1038,16 @@ def _execute_concurrent_open(
         errors: dict[str, Exception] = {}
         for venue, future in futures.items():
             try:
-                results[venue] = future.result()
+                result, elapsed_ms = future.result()
+                results[venue] = result
+                timings[f"{venue}OrderMs"] = elapsed_ms
             except Exception as exc:
                 errors[venue] = exc
+                exc_timing = getattr(exc, "timing", {}) if isinstance(getattr(exc, "timing", None), dict) else {}
+                if "callMs" in exc_timing:
+                    timings[f"{venue}OrderMs"] = exc_timing["callMs"]
+
+    timings["concurrentOpenMs"] = _elapsed_ms(concurrent_started)
 
     if errors:
         unwind: dict[str, Any] = {}
@@ -579,8 +1056,60 @@ def _execute_concurrent_open(
         if "kalshi" in results and "poly" in errors:
             unwind["kalshi"] = _try_unwind_kalshi(req.kalshi_id, req.kalshi_action, contracts)
         details = "; ".join(f"{venue}: {error}" for venue, error in errors.items())
-        raise RuntimeError(f"Concurrent open failed ({details}). Unwind attempted: {unwind}")
-    return results["poly"], results["kalshi"]
+        if "poly" in results and "kalshi" in errors and not unwind.get("poly", {}).get("ok"):
+            error = OneSidedOpenError(
+                f"Concurrent open failed ({details}). Unwind attempted: {unwind}",
+                filled_leg=_open_leg(
+                    "polymarket",
+                    req.poly_id,
+                    req.poly_action,
+                    contracts,
+                    poly_ask,
+                    poly_spend,
+                    results["poly"],
+                ),
+                missing_leg=_open_leg(
+                    "kalshi",
+                    req.kalshi_id,
+                    req.kalshi_action,
+                    contracts,
+                    kalshi_ask,
+                    kalshi_spend,
+                    {"error": str(errors["kalshi"])},
+                ),
+                unwind=unwind,
+            )
+            _attach_timing(error, timings)
+            raise error
+        if "kalshi" in results and "poly" in errors and not unwind.get("kalshi", {}).get("ok"):
+            error = OneSidedOpenError(
+                f"Concurrent open failed ({details}). Unwind attempted: {unwind}",
+                filled_leg=_open_leg(
+                    "kalshi",
+                    req.kalshi_id,
+                    req.kalshi_action,
+                    contracts,
+                    kalshi_ask,
+                    kalshi_spend,
+                    results["kalshi"],
+                ),
+                missing_leg=_open_leg(
+                    "polymarket",
+                    req.poly_id,
+                    req.poly_action,
+                    contracts,
+                    poly_ask,
+                    poly_spend,
+                    {"error": str(errors["poly"])},
+                ),
+                unwind=unwind,
+            )
+            _attach_timing(error, timings)
+            raise error
+        error = RuntimeError(f"Concurrent open failed ({details}). Unwind attempted: {unwind}")
+        _attach_timing(error, timings)
+        raise error
+    return results["poly"], results["kalshi"], timings
 
 
 def _execute_concurrent_close(
@@ -617,11 +1146,16 @@ def _place_poly_buy(
     max_price: Decimal,
     max_spend: Decimal,
 ) -> dict:
-    sdk = _poly_sdk()
-    private_key, wallet = _poly_credentials()
     token_id = _poly_token_id(market_id, action)
-    with sdk.SecureClient.create(private_key=private_key, wallet=wallet) as client:
-        result = client.place_market_order(
+    limit_cost = _money(contracts * max_price)
+    if limit_cost > max_spend:
+        raise RuntimeError(f"Polymarket exact-share buy cost {limit_cost} exceeds max spend {max_spend}")
+    if spend < POLY_MIN_MARKET_BUY_DOLLARS:
+        min_contracts = min_poly_market_buy_contracts(max_price)
+        raise RuntimeError(_poly_minimum_message(contracts, max_price, min_contracts))
+    client = _poly_secure_client()
+    with _POLY_CLIENT_LOCK:
+        signed = client.create_market_order(
             token_id=token_id,
             side="BUY",
             amount=str(spend),
@@ -629,9 +1163,8 @@ def _place_poly_buy(
             max_price=str(_price(max_price)),
             order_type="FOK",
         )
-    if not result.ok:
-        raise RuntimeError(f"Polymarket buy rejected: {result.code} {result.message}")
-    return _poly_order_response(result, filled_shares=contracts, filled_cost=spend)
+        result = client.post_order(signed)
+    return _poly_sdk_order_response(result, filled_shares=contracts, price=max_price, action="buy")
 
 
 def _try_unwind_poly(market_id: str, action: str, contracts: Decimal) -> dict:
@@ -657,20 +1190,18 @@ def _try_unwind_kalshi(ticker: str, action: str, contracts: Decimal) -> dict:
 
 
 def _place_poly_sell(market_id: str, action: str, contracts: Decimal, min_price: Decimal) -> dict:
-    sdk = _poly_sdk()
-    private_key, wallet = _poly_credentials()
     token_id = _poly_token_id(market_id, action)
-    with sdk.SecureClient.create(private_key=private_key, wallet=wallet) as client:
-        result = client.place_market_order(
+    client = _poly_secure_client()
+    with _POLY_CLIENT_LOCK:
+        signed = client.create_market_order(
             token_id=token_id,
             side="SELL",
             shares=str(contracts),
             min_price=str(_price(min_price)),
             order_type="FOK",
         )
-    if not result.ok:
-        raise RuntimeError(f"Polymarket sell rejected: {result.code} {result.message}")
-    return _poly_order_response(result, filled_shares=contracts)
+        result = client.post_order(signed)
+    return _poly_sdk_order_response(result, filled_shares=contracts, price=min_price, action="sell")
 
 
 def _poly_order_response(
@@ -689,6 +1220,35 @@ def _poly_order_response(
         "filled_shares": str(filled_shares) if filled_shares is not None else "",
         "filled_cost": str(filled_cost) if filled_cost is not None else "",
         "trade_ids": list(result.trade_ids),
+    }
+
+
+def _poly_sdk_order_response(
+    result: Any,
+    *,
+    filled_shares: Decimal,
+    price: Decimal,
+    action: str,
+) -> dict:
+    if not bool(getattr(result, "ok", False)):
+        code = str(getattr(result, "code", "rejected"))
+        message = str(getattr(result, "message", result))
+        error_message = f"Polymarket {action} rejected: {code} {message}"
+        if _is_liquidity_rejection_text(error_message):
+            raise LiquidityMiss(error_message)
+        raise RuntimeError(error_message)
+    raw = result.model_dump(mode="json") if hasattr(result, "model_dump") else repr(result)
+    return {
+        "ok": True,
+        "order_id": str(getattr(result, "order_id", "")),
+        "status": str(getattr(result, "status", "matched")),
+        "making_amount": str(getattr(result, "making_amount", "")),
+        "taking_amount": str(getattr(result, "taking_amount", "")),
+        "filled_shares": str(filled_shares),
+        "filled_cost": str(_money(filled_shares * price)),
+        "trade_ids": list(getattr(result, "trade_ids", ()) or ()),
+        "transactions_hashes": list(getattr(result, "transactions_hashes", ()) or ()),
+        "raw": raw,
     }
 
 
@@ -715,7 +1275,7 @@ def _place_kalshi_buy(ticker: str, action: str, contracts: Decimal, limit_price:
     verified = _verify_kalshi_fill(result, contracts)
     fill_count = _kalshi_fill_count(verified) or Decimal("0")
     if fill_count < contracts:
-        raise RuntimeError(f"Kalshi FOK did not fully fill: {verified}")
+        raise LiquidityMiss(f"Kalshi FOK did not fully fill: {verified}")
     return verified
 
 
@@ -742,8 +1302,16 @@ def _place_kalshi_sell(ticker: str, action: str, contracts: Decimal, min_price: 
     verified = _verify_kalshi_fill(result, contracts)
     fill_count = _kalshi_fill_count(verified) or Decimal("0")
     if fill_count < contracts:
-        raise RuntimeError(f"Kalshi FOK sell did not fully fill: {verified}")
+        raise LiquidityMiss(f"Kalshi FOK sell did not fully fill: {verified}")
     return verified
+
+
+def _kalshi_client() -> httpx.Client:
+    global _KALSHI_CLIENT
+    with _KALSHI_CLIENT_LOCK:
+        if _KALSHI_CLIENT is None or _KALSHI_CLIENT.is_closed:
+            _KALSHI_CLIENT = httpx.Client(timeout=20)
+        return _KALSHI_CLIENT
 
 
 def _kalshi_order(payload: dict) -> dict:
@@ -751,10 +1319,34 @@ def _kalshi_order(payload: dict) -> dict:
     headers = kalshi_data._build_auth_headers("POST", path)
     if not headers:
         raise RuntimeError("Kalshi credentials are not configured")
-    resp = httpx.post(f"{kalshi_data.BASE_URL}/portfolio/events/orders", headers=headers, json=payload, timeout=20)
+    resp = _kalshi_client().post(f"{kalshi_data.BASE_URL}/portfolio/events/orders", headers=headers, json=payload)
     if resp.status_code >= 400:
-        raise RuntimeError(_format_kalshi_error(resp.status_code, resp.text))
+        raise _kalshi_exception_from_response(resp.status_code, resp.text)
     return resp.json()
+
+
+def _is_liquidity_rejection_text(message: str) -> bool:
+    text = str(message or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "resting volume",
+            "insufficient liquidity",
+            "insufficient depth",
+            "fill_or_kill",
+            "fill or kill",
+            "fok",
+            "could not fill",
+            "liquidity vanished",
+        )
+    )
+
+
+def _kalshi_exception_from_response(status_code: int, response_text: str) -> Exception:
+    message = _format_kalshi_error(status_code, response_text)
+    if _is_liquidity_rejection_text(message):
+        return LiquidityMiss(message)
+    return RuntimeError(message)
 
 
 def _format_kalshi_error(status_code: int, response_text: str) -> str:
@@ -769,7 +1361,9 @@ def _format_kalshi_error(status_code: int, response_text: str) -> str:
                     "Kalshi FOK could not fill the whole order at the current resting volume. "
                     "The book likely moved or thinned before execution; refresh depth or retry with a smaller size."
                 )
-            return f"Kalshi HTTP {status_code}: {code or message or response_text[:240]}"
+            if code and message:
+                return f"Kalshi HTTP {status_code}: {code} - {message}"
+            return f"Kalshi HTTP {status_code}: {code or message or response_text[:300]}"
     except Exception:
         pass
     return f"Kalshi HTTP {status_code}: {response_text[:300]}"
@@ -778,7 +1372,7 @@ def _format_kalshi_error(status_code: int, response_text: str) -> str:
 def _kalshi_lookup_order(order_id: str) -> dict:
     path = "/trade-api/v2/portfolio/orders"
     headers = kalshi_data._build_auth_headers("GET", path)
-    resp = httpx.get(f"{kalshi_data.BASE_URL}/portfolio/orders", headers=headers, timeout=20)
+    resp = _kalshi_client().get(f"{kalshi_data.BASE_URL}/portfolio/orders", headers=headers)
     if resp.status_code >= 400:
         return {"order_id": order_id, "lookup_error": f"HTTP {resp.status_code}"}
     orders = resp.json().get("orders") or []

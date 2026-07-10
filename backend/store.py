@@ -8,7 +8,27 @@ from typing import Any
 
 PROJECT_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 DATA_DIR = os.path.join(PROJECT_ROOT, "data")
-DB_PATH = os.getenv("THANOS_DB_PATH", os.path.join(DATA_DIR, "thanos.sqlite3"))
+DEFAULT_DB_PATH = os.path.join(DATA_DIR, "arbitroly.sqlite3")
+LEGACY_DB_PATH = os.path.join(DATA_DIR, "thanos.sqlite3")
+DB_PATH = (
+    os.getenv("ARBITROLY_DB_PATH")
+    or os.getenv("THANOS_DB_PATH")
+    or (LEGACY_DB_PATH if os.path.exists(LEGACY_DB_PATH) else DEFAULT_DB_PATH)
+)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
 
 
 DEFAULT_BOT_SETTINGS: dict[str, Any] = {
@@ -44,6 +64,10 @@ DEFAULT_BOT_SETTINGS: dict[str, Any] = {
     "market_data_max_age_ms": 1000,
     "balance_cache_seconds": 5,
     "execution_strategy": "sequential",
+    "settlement_reconciliation_enabled": _env_bool("SETTLEMENT_RECONCILIATION_ENABLED", True),
+    "settlement_reconciliation_interval_seconds": _env_int("SETTLEMENT_RECONCILIATION_INTERVAL_SECONDS", 300),
+    "require_execution_smoke_test": _env_bool("REQUIRE_EXECUTION_SMOKE_TEST", True),
+    "block_live_trading_on_one_sided": _env_bool("BLOCK_LIVE_TRADING_ON_ONE_SIDED", True),
     "telegram_enabled": False,
     "telegram_bot_token": "",
     "telegram_chat_id": "",
@@ -84,6 +108,7 @@ class Store:
                     poly_title TEXT NOT NULL,
                     kalshi_id TEXT NOT NULL,
                     kalshi_title TEXT NOT NULL,
+                    yes_mapping TEXT NOT NULL DEFAULT 'kalshi_yes',
                     added_at TEXT NOT NULL
                 );
 
@@ -126,9 +151,57 @@ class Store:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS pnl_ledger (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    venue TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    amount REAL NOT NULL DEFAULT 0,
+                    currency TEXT NOT NULL DEFAULT 'USD',
+                    position_id TEXT,
+                    market_id TEXT,
+                    condition_id TEXT,
+                    ref_id TEXT,
+                    data_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_pnl_ledger_ref
+                ON pnl_ledger(ref_id)
+                WHERE ref_id IS NOT NULL AND ref_id != '';
                 """
             )
+            columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(whitelisted_pairs)").fetchall()
+            }
+            if "yes_mapping" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE whitelisted_pairs ADD COLUMN yes_mapping TEXT NOT NULL DEFAULT 'kalshi_yes'"
+                )
+            self._backfill_whitelist_yes_mapping()
             self._conn.commit()
+
+    def _backfill_whitelist_yes_mapping(self) -> None:
+        rows = self._conn.execute("SELECT pair_key, review_json FROM ai_pair_reviews").fetchall()
+        for row in rows:
+            try:
+                review = json.loads(row["review_json"])
+            except json.JSONDecodeError:
+                continue
+            yes_mapping = review.get("yesMapping") or review.get("yes_mapping")
+            if yes_mapping != "kalshi_no":
+                continue
+            self._conn.execute(
+                """
+                UPDATE whitelisted_pairs
+                SET yes_mapping = 'kalshi_no'
+                WHERE id = ? AND yes_mapping = 'kalshi_yes'
+                """,
+                (row["pair_key"],),
+            )
 
     def get_json(self, table: str, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -177,7 +250,7 @@ class Store:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, poly_id, poly_title, kalshi_id, kalshi_title, added_at
+                SELECT id, poly_id, poly_title, kalshi_id, kalshi_title, yes_mapping, added_at
                 FROM whitelisted_pairs
                 ORDER BY added_at DESC
                 """
@@ -188,15 +261,17 @@ class Store:
         now = utc_now()
         pair_id = pair.get("id") or f"{pair['polyId']}::{pair['kalshiId']}"
         added_at = pair.get("addedAt") or now
+        yes_mapping = "kalshi_no" if pair.get("yesMapping") == "kalshi_no" or pair.get("yes_mapping") == "kalshi_no" else "kalshi_yes"
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO whitelisted_pairs
-                    (id, poly_id, poly_title, kalshi_id, kalshi_title, added_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (id, poly_id, poly_title, kalshi_id, kalshi_title, yes_mapping, added_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     poly_title = excluded.poly_title,
-                    kalshi_title = excluded.kalshi_title
+                    kalshi_title = excluded.kalshi_title,
+                    yes_mapping = excluded.yes_mapping
                 """,
                 (
                     pair_id,
@@ -204,6 +279,7 @@ class Store:
                     pair["polyTitle"],
                     pair["kalshiId"],
                     pair["kalshiTitle"],
+                    yes_mapping,
                     added_at,
                 ),
             )
@@ -214,6 +290,7 @@ class Store:
             "polyTitle": pair["polyTitle"],
             "kalshiId": pair["kalshiId"],
             "kalshiTitle": pair["kalshiTitle"],
+            "yesMapping": yes_mapping,
             "addedAt": added_at,
         }
 
@@ -227,6 +304,19 @@ class Store:
         with self._lock:
             self._conn.execute("DELETE FROM whitelisted_pairs WHERE id = ?", (pair_id,))
             self._conn.commit()
+
+    def delete_whitelisted_pairs(self, pair_ids: list[str]) -> int:
+        ids = [str(pair_id) for pair_id in pair_ids if pair_id]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            cur = self._conn.execute(
+                f"DELETE FROM whitelisted_pairs WHERE id IN ({placeholders})",
+                ids,
+            )
+            self._conn.commit()
+        return int(cur.rowcount or 0)
 
     def list_positions(self, status: str | None = None) -> list[dict[str, Any]]:
         query = "SELECT payload_json FROM positions"
@@ -244,6 +334,19 @@ class Store:
             except json.JSONDecodeError:
                 continue
         return positions
+
+    def get_position(self, position_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM positions WHERE id = ?",
+                (position_id,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["payload_json"])
+        except json.JSONDecodeError:
+            return None
 
     def upsert_position(self, position: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
@@ -310,6 +413,128 @@ class Store:
                 pos["closeReason"] = close_reason
             return self.upsert_position(pos)
         return None
+
+    def upsert_ledger_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now()
+        payload = dict(entry)
+        ref_id = str(payload.get("refId") or payload.get("ref_id") or "")
+        with self._lock:
+            existing = None
+            if ref_id:
+                existing = self._conn.execute(
+                    "SELECT id, created_at, data_json FROM pnl_ledger WHERE ref_id = ?",
+                    (ref_id,),
+                ).fetchone()
+            entry_id = (
+                (str(existing["id"]) if existing else "")
+                or str(payload.get("id") or "")
+                or os.urandom(16).hex()
+            )
+            created_at = (
+                str(payload.get("createdAt") or payload.get("created_at") or "")
+                or (str(existing["created_at"]) if existing else "")
+                or now
+            )
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            if existing:
+                try:
+                    previous = json.loads(existing["data_json"])
+                except json.JSONDecodeError:
+                    previous = {}
+                data = {**previous, **data}
+
+            row_values = (
+                entry_id,
+                created_at,
+                now,
+                str(payload.get("venue") or ""),
+                str(payload.get("eventType") or payload.get("event_type") or ""),
+                str(payload.get("status") or "recorded"),
+                float(payload.get("amount") or 0),
+                str(payload.get("currency") or "USD"),
+                str(payload.get("positionId") or payload.get("position_id") or "") or None,
+                str(payload.get("marketId") or payload.get("market_id") or "") or None,
+                str(payload.get("conditionId") or payload.get("condition_id") or "") or None,
+                ref_id or None,
+                json.dumps(data),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO pnl_ledger
+                    (id, created_at, updated_at, venue, event_type, status, amount, currency,
+                     position_id, market_id, condition_id, ref_id, data_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    venue = excluded.venue,
+                    event_type = excluded.event_type,
+                    status = excluded.status,
+                    amount = excluded.amount,
+                    currency = excluded.currency,
+                    position_id = excluded.position_id,
+                    market_id = excluded.market_id,
+                    condition_id = excluded.condition_id,
+                    ref_id = excluded.ref_id,
+                    data_json = excluded.data_json
+                """,
+                row_values,
+            )
+            self._conn.commit()
+        return self.get_ledger_entry(entry_id) or {}
+
+    def get_ledger_entry(self, entry_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, created_at, updated_at, venue, event_type, status, amount,
+                       currency, position_id, market_id, condition_id, ref_id, data_json
+                FROM pnl_ledger
+                WHERE id = ?
+                """,
+                (entry_id,),
+            ).fetchone()
+        return self._ledger_from_row(row) if row else None
+
+    def get_ledger_by_ref(self, ref_id: str) -> dict[str, Any] | None:
+        if not ref_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, created_at, updated_at, venue, event_type, status, amount,
+                       currency, position_id, market_id, condition_id, ref_id, data_json
+                FROM pnl_ledger
+                WHERE ref_id = ?
+                """,
+                (ref_id,),
+            ).fetchone()
+        return self._ledger_from_row(row) if row else None
+
+    def list_ledger_entries(
+        self,
+        *,
+        event_type: str | None = None,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        query = """
+            SELECT id, created_at, updated_at, venue, event_type, status, amount,
+                   currency, position_id, market_id, condition_id, ref_id, data_json
+            FROM pnl_ledger
+            WHERE 1 = 1
+        """
+        params: list[Any] = []
+        if event_type:
+            query += " AND event_type = ?"
+            params.append(event_type)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._ledger_from_row(row) for row in rows]
 
     def try_claim_live_pair(self, poly_id: str, kalshi_id: str, owner_id: str | None = None) -> tuple[bool, str, str]:
         pair_key = self._live_pair_key(poly_id, kalshi_id)
@@ -427,6 +652,21 @@ class Store:
             ).fetchall()
         return [self._log_from_row(row) for row in rows]
 
+    def list_logs(self, event_type: str | None = None, limit: int = 1000) -> list[dict[str, Any]]:
+        query = """
+            SELECT id, created_at, level, event_type, message, data_json
+            FROM bot_logs
+        """
+        params: list[Any] = []
+        if event_type:
+            query += " WHERE event_type = ?"
+            params.append(event_type)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._log_from_row(row) for row in rows]
+
     def daily_trade_count(self) -> int:
         today = datetime.now(timezone.utc).date().isoformat()
         with self._lock:
@@ -442,9 +682,12 @@ class Store:
         return int(row["count"] or 0)
 
     def daily_realized_pnl(self) -> float:
-        total = 0.0
+        total = self._daily_ledger_realized_pnl()
+        ledger_position_ids = self._ledger_realized_position_ids()
         today = datetime.now(timezone.utc).date().isoformat()
         for position in self.list_positions():
+            if str(position.get("id") or "") in ledger_position_ids:
+                continue
             closed_at = str(position.get("closedAt") or "")
             if closed_at.startswith(today):
                 try:
@@ -452,6 +695,35 @@ class Store:
                 except (TypeError, ValueError):
                     continue
         return total
+
+    def _daily_ledger_realized_pnl(self) -> float:
+        today = datetime.now(timezone.utc).date().isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COALESCE(SUM(amount), 0) AS total
+                FROM pnl_ledger
+                WHERE substr(created_at, 1, 10) = ?
+                  AND event_type = 'position_realized'
+                  AND status IN ('settled', 'confirmed')
+                """,
+                (today,),
+            ).fetchone()
+        return float(row["total"] or 0)
+
+    def _ledger_realized_position_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT position_id
+                FROM pnl_ledger
+                WHERE event_type = 'position_realized'
+                  AND status IN ('settled', 'confirmed')
+                  AND position_id IS NOT NULL
+                  AND position_id != ''
+                """
+            ).fetchall()
+        return {str(row["position_id"]) for row in rows}
 
     def get_state(self, key: str, default: Any = None) -> Any:
         return self.get_json("bot_state", key, default)
@@ -525,6 +797,7 @@ class Store:
             "polyTitle": row["poly_title"],
             "kalshiId": row["kalshi_id"],
             "kalshiTitle": row["kalshi_title"],
+            "yesMapping": row["yes_mapping"],
             "addedAt": row["added_at"],
         }
 
@@ -540,6 +813,28 @@ class Store:
             "level": row["level"],
             "eventType": row["event_type"],
             "message": row["message"],
+            "data": data,
+        }
+
+    @staticmethod
+    def _ledger_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            data = json.loads(row["data_json"])
+        except json.JSONDecodeError:
+            data = {}
+        return {
+            "id": row["id"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+            "venue": row["venue"],
+            "eventType": row["event_type"],
+            "status": row["status"],
+            "amount": float(row["amount"] or 0),
+            "currency": row["currency"],
+            "positionId": row["position_id"],
+            "marketId": row["market_id"],
+            "conditionId": row["condition_id"],
+            "refId": row["ref_id"],
             "data": data,
         }
 

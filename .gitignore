@@ -33,6 +33,13 @@ bot/*.db
 data/*.sqlite
 data/*.sqlite3
 data/*.db
+data/*.bak
+
+# Local deployment tooling/config
+.gcloud-cli/
+.gcloud-config/
+.gcloud-sdk-local/
+.gcloud-ssh/
 
 # Logs
 *.log

@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import type { ArbitragePosition, Market, WhitelistedPair } from "../types";
+import { getSettlingState, hasMarketClosed, terminalOutcome, type SettlingState } from "../utils/settlement";
 
 interface DepthResult {
   ideal_bet: number;
   best_direction: "A" | "B";
+  yes_mapping?: "kalshi_yes" | "kalshi_no";
   edge_threshold_used: number;
   poly_yes_levels: number;
   poly_no_levels: number;
@@ -39,13 +41,14 @@ interface FeeConfig {
 }
 
 const DEFAULT_FEES: FeeConfig = { polyFee: 0.02, kalshiFee: 0.07 };
-const FEE_STORAGE_KEY = "thanos:fees";
+const FEE_STORAGE_KEY = "arbitroly:fees";
+const LEGACY_FEE_STORAGE_KEY = "thanos:fees";
 const POLY_MIN_MARKET_BUY_DOLLARS = 1;
-const EXPECTED_EXECUTION_VERSION = "open-close-v10-live-pair-claim";
+const EXPECTED_EXECUTION_VERSION = "open-close-polymarket-sdk-v2-buy-sell";
 
 function loadFees(): FeeConfig {
   try {
-    const raw = localStorage.getItem(FEE_STORAGE_KEY);
+    const raw = localStorage.getItem(FEE_STORAGE_KEY) ?? localStorage.getItem(LEGACY_FEE_STORAGE_KEY);
     if (raw) return { ...DEFAULT_FEES, ...JSON.parse(raw) };
   } catch { /* ignore */ }
   return DEFAULT_FEES;
@@ -57,6 +60,10 @@ interface TradeCalc {
   kalshiAction: "YES" | "NO";
   polyAsk: number;
   kalshiAsk: number;
+  grossEdge: number;
+  netEdge: number;
+  polyFeePerContract?: number;
+  polyFeeSource?: string;
   contracts: number;        // units purchased
   polySpend: number;        // includes Poly taker fee
   kalshiSpend: number;      // includes Kalshi at-risk fee
@@ -68,6 +75,18 @@ interface TradeCalc {
   grossProfitPct: number;
   netProfit: number;        // profit after all entry-side fees (deterministic)
   netProfitPct: number;
+}
+
+interface EdgeCandidate {
+  direction: "A" | "B";
+  polyAction: "YES" | "NO";
+  kalshiAction: "YES" | "NO";
+  polyAsk: number;
+  kalshiAsk: number;
+  grossEdge: number;
+  netEdge: number;
+  polyFeePerContract?: number;
+  polyFeeSource?: string;
 }
 
 interface TradeModal {
@@ -86,6 +105,7 @@ interface WhitelistedPanelProps {
   selectedKalshi: Market | null;
   onWhitelist: () => void;
   onRemovePair: (pairId: string) => void;
+  onRemovePairs?: (pairIds: string[]) => Promise<void> | void;
   onRefreshPairs: () => void;
   pairsRefreshing?: boolean;
   pairsStreamConnected?: boolean;
@@ -100,6 +120,7 @@ export function WhitelistedPanel({
   selectedKalshi,
   onWhitelist,
   onRemovePair,
+  onRemovePairs,
   onRefreshPairs,
   pairsRefreshing = false,
   pairsStreamConnected = false,
@@ -112,6 +133,7 @@ export function WhitelistedPanel({
   const [tradeModal, setTradeModal] = useState<TradeModal | null>(null);
   const [depthResults, setDepthResults] = useState<Record<string, DepthResult>>({});
   const [depthScanning, setDepthScanning] = useState<Record<string, boolean>>({});
+  const [removingOldPairs, setRemovingOldPairs] = useState(false);
   const [fees] = useState<FeeConfig>(loadFees);
 
   // liveMarkets take priority over allMarkets for price display
@@ -156,8 +178,8 @@ export function WhitelistedPanel({
       } else if (sortField === "kalshi") {
         cmp = a.kalshiTitle.localeCompare(b.kalshiTitle);
       } else if (sortField === "edge") {
-        const edgeA = polyA && kalshiA ? computeEdge(polyA, kalshiA, fees) : null;
-        const edgeB = polyB && kalshiB ? computeEdge(polyB, kalshiB, fees) : null;
+        const edgeA = polyA && kalshiA ? computeEdge(polyA, kalshiA, fees, a.yesMapping) : null;
+        const edgeB = polyB && kalshiB ? computeEdge(polyB, kalshiB, fees, b.yesMapping) : null;
         cmp = (edgeA ?? -Infinity) - (edgeB ?? -Infinity);
       } else if (sortField === "closes") {
         const dateA = closeSortDate(polyA, kalshiA);
@@ -168,7 +190,27 @@ export function WhitelistedPanel({
       }
       return sortDir === "asc" ? cmp : -cmp;
     });
-  }, [pairs, sortField, sortDir, allMarkets, liveById]);
+  }, [pairs, sortField, sortDir, allMarkets, liveById, fees]);
+
+  const oldPairIds = useMemo(() => {
+    return pairs
+      .filter((pair) => {
+        const poly = marketById(pair.polyId, "polymarket");
+        const kalshi = marketById(pair.kalshiId, "kalshi");
+        return isOldPair(poly, kalshi);
+      })
+      .map((pair) => pair.id);
+  }, [pairs, allMarkets, liveById]);
+
+  async function handleRemoveOldPairs() {
+    if (!oldPairIds.length || !onRemovePairs) return;
+    setRemovingOldPairs(true);
+    try {
+      await onRemovePairs(oldPairIds);
+    } finally {
+      setRemovingOldPairs(false);
+    }
+  }
 
   async function handleScanDepth(pair: WhitelistedPair) {
     setDepthScanning((prev) => ({ ...prev, [pair.id]: true }));
@@ -176,7 +218,7 @@ export function WhitelistedPanel({
       // Require a small positive net edge after venue-specific fees.
       const minNetEdge = 0.005;
       const res = await fetch(
-        `/api/markets/depth?poly_id=${encodeURIComponent(pair.polyId)}&kalshi_id=${encodeURIComponent(pair.kalshiId)}&edge_threshold=${minNetEdge.toFixed(4)}&poly_fee=${fees.polyFee.toFixed(4)}&kalshi_fee=${fees.kalshiFee.toFixed(4)}`,
+        `/api/markets/depth?poly_id=${encodeURIComponent(pair.polyId)}&kalshi_id=${encodeURIComponent(pair.kalshiId)}&edge_threshold=${minNetEdge.toFixed(4)}&poly_fee=${fees.polyFee.toFixed(4)}&kalshi_fee=${fees.kalshiFee.toFixed(4)}&yes_mapping=${normalizedYesMapping(pair.yesMapping)}`,
       );
       if (res.ok) {
         const data: DepthResult = await res.json();
@@ -194,7 +236,7 @@ export function WhitelistedPanel({
   function handleOpenTrade(pair: WhitelistedPair, poly: Market, kalshi: Market) {
     const betRaw = parseFloat(betSizes[pair.id] ?? "");
     if (!betRaw || betRaw <= 0) return;
-    const calc = calcTrade(poly, kalshi, betRaw, fees);
+    const calc = calcTrade(poly, kalshi, betRaw, fees, pair.yesMapping);
     if (!calc) return;
     setTradeModal({ pair, poly, kalshi, calc, mode: "open" });
   }
@@ -202,7 +244,7 @@ export function WhitelistedPanel({
   return (
     <div className="bg-gray-900 border border-gray-800 rounded-lg overflow-hidden">
       {/* Header */}
-      <div className="px-4 py-3 border-b border-gray-800 bg-gray-900/50 flex items-center justify-between gap-3">
+      <div className="px-4 py-2.5 border-b border-gray-800 bg-gray-900/50 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <h2 className="font-semibold text-white">Whitelisted Pairs</h2>
           <span className="text-xs text-gray-500">{pairs.length} pair{pairs.length !== 1 ? "s" : ""}</span>
@@ -256,6 +298,22 @@ export function WhitelistedPanel({
             {pairsRefreshing ? "Refreshing…" : "Refresh"}
           </button>
           <button
+            onClick={handleRemoveOldPairs}
+            disabled={!onRemovePairs || removingOldPairs || oldPairIds.length === 0}
+            title={
+              oldPairIds.length > 0
+                ? `Remove ${oldPairIds.length} whitelisted pair${oldPairIds.length !== 1 ? "s" : ""} that are settling or past close`
+                : "No settling or expired whitelisted pairs detected"
+            }
+            className={`px-3 py-1.5 rounded text-sm font-semibold transition-colors whitespace-nowrap ${
+              onRemovePairs && oldPairIds.length > 0 && !removingOldPairs
+                ? "bg-red-950/70 text-red-200 border border-red-800 hover:bg-red-900"
+                : "bg-gray-800 text-gray-600 cursor-not-allowed border border-gray-800"
+            }`}
+          >
+            {removingOldPairs ? "REMOVING..." : "REMOVE ALL OLD PAIRS"}
+          </button>
+          <button
             onClick={onWhitelist}
             disabled={!canWhitelist}
             className={`px-4 py-1.5 rounded text-sm font-semibold transition-colors ${
@@ -274,15 +332,15 @@ export function WhitelistedPanel({
           No whitelisted pairs yet — tick one Polymarket and one Kalshi market, then click WHITELIST
         </div>
       ) : (
-        <div className="overflow-y-auto overflow-x-auto" style={{ maxHeight: "calc(5 * 72px)" }}>
-          <table className="w-full text-sm" style={{ minWidth: "900px" }}>
+        <div className="overflow-y-auto overflow-x-auto" style={{ maxHeight: "360px" }}>
+          <table className="w-full text-xs" style={{ minWidth: "900px" }}>
             <thead className="sticky top-0 bg-gray-900 z-10">
-              <tr className="border-b border-gray-700 text-left text-xs uppercase tracking-wide">
+              <tr className="border-b border-gray-700 text-left text-[11px] uppercase tracking-wide">
                 {(["polymarket", "kalshi", "edge", "closes"] as SortField[]).map((field) => (
                   <th
                     key={field}
                     onClick={() => handleSort(field)}
-                    className={`px-3 py-2 cursor-pointer select-none hover:text-white transition-colors ${
+                    className={`px-2 py-1.5 cursor-pointer select-none hover:text-white transition-colors ${
                       sortField === field ? "text-gray-200" : "text-gray-500"
                     } ${field === "edge" ? "w-[8%] text-center" : field === "closes" ? "w-[12%] text-right" : "w-[22%]"}`}
                   >
@@ -290,83 +348,87 @@ export function WhitelistedPanel({
                     <SortIcon field={field} />
                   </th>
                 ))}
-                <th className="px-3 py-2 text-gray-500 w-[13%] text-center whitespace-nowrap" title="Scan order book depth to find ideal position size">Ideal / Bet</th>
-                <th className="px-2 py-2 w-[6%]" />
-                <th className="px-2 py-2 w-[4%]" />
+                <th className="px-2 py-1.5 text-gray-500 w-[13%] text-center whitespace-nowrap" title="Scan order book depth to find ideal position size">Ideal / Bet</th>
+                <th className="px-1.5 py-1.5 w-[6%]" />
+                <th className="px-1.5 py-1.5 w-[4%]" />
               </tr>
             </thead>
             <tbody>
               {sortedPairs.map((pair) => {
                 const poly = marketById(pair.polyId, "polymarket");
                 const kalshi = marketById(pair.kalshiId, "kalshi");
-                const edgeGross = poly && kalshi ? computeEdge(poly, kalshi, null) : null;
-                const edgeNet = poly && kalshi ? computeEdge(poly, kalshi, fees) : null;
+                const yesMapping = normalizedYesMapping(pair.yesMapping);
+                const edgeCandidate = poly && kalshi ? bestEdgeCandidate(poly, kalshi, fees, yesMapping) : null;
+                const edgeGross = edgeCandidate?.grossEdge ?? null;
+                const edgeNet = edgeCandidate?.netEdge ?? null;
                 const edgeUnavailableReason = !poly
                   ? "Polymarket live data unavailable for this whitelisted ID"
                   : !kalshi
                     ? "Kalshi live data unavailable for this whitelisted ticker"
-                    : "One or both venues have no usable ask prices";
+                    : "Neither direction has complete buyable ask prices";
+                const settling = getSettlingState(poly, kalshi, poly?.end_date ?? "", kalshi?.end_date ?? "");
+                const oldPair = isOldPair(poly, kalshi);
                 const polyEndDate = poly?.end_date ?? "";
                 const kalshiEndDate = kalshi?.end_date ?? "";
                 const betRaw = parseFloat(betSizes[pair.id] ?? "");
                 const betValid = betRaw > 0;
-                const calc = betValid && poly && kalshi ? calcTrade(poly, kalshi, betRaw, fees) : null;
+                const calc = betValid && poly && kalshi ? calcTrade(poly, kalshi, betRaw, fees, yesMapping) : null;
                 const hasEdge = edgeNet !== null && edgeNet > 0;
-                const canOpen = betValid && calc !== null && hasEdge;
+                const canOpen = betValid && calc !== null && hasEdge && !oldPair;
                 const depthResult = depthResults[pair.id];
 
                 return (
-                  <tr key={pair.id} className="border-b border-gray-800 hover:bg-gray-800/40 transition-colors" style={{ height: "72px" }}>
+                  <tr key={pair.id} className="border-b border-gray-800 hover:bg-gray-800/40 transition-colors" style={{ height: "52px" }}>
                     {/* Polymarket */}
-                    <td className="px-3 py-2">
-                      <div className="truncate text-blue-300 text-xs font-medium" title={pair.polyTitle}>
+                    <td className="px-2 py-1 align-top">
+                      <div className="truncate text-xs font-medium leading-tight text-blue-300" title={pair.polyTitle}>
                         {pair.polyTitle}
                       </div>
                       {poly && (
-                        <div className="text-[11px] text-gray-500 font-mono mt-0.5">
-                          Y: {poly.yes_bid > 0 ? `${fmtCent(poly.yes_bid)}/${fmtCent(poly.yes_ask)}` : "—"}
+                        <div className="mt-0.5 font-mono text-[10px] leading-tight text-gray-500">
+                          Y: {fmtQuote(poly.yes_bid, poly.yes_ask)}
                           &nbsp;·&nbsp;
-                          N: {poly.no_bid > 0 ? `${fmtCent(poly.no_bid)}/${fmtCent(poly.no_ask)}` : "—"}
+                          N: {fmtQuote(poly.no_bid, poly.no_ask)}
                         </div>
                       )}
                       {calc && (
-                        <div className="text-[10px] text-gray-600 mt-0.5">
+                        <div className="mt-0.5 text-[10px] leading-tight text-gray-600">
                           → Buy {calc.polyAction} · ${calc.polySpend.toFixed(2)}
                         </div>
                       )}
                     </td>
 
                     {/* Kalshi */}
-                    <td className="px-3 py-2">
-                      <div className="truncate text-green-300 text-xs font-medium" title={pair.kalshiTitle}>
+                    <td className="px-2 py-1 align-top">
+                      <div className="truncate text-xs font-medium leading-tight text-green-300" title={pair.kalshiTitle}>
                         {pair.kalshiTitle}
                       </div>
                       {kalshi && (
-                        <div className="text-[11px] text-gray-500 font-mono mt-0.5">
-                          Y: {kalshi.yes_bid > 0 ? `${fmtCent(kalshi.yes_bid)}/${fmtCent(kalshi.yes_ask)}` : "—"}
+                        <div className="mt-0.5 font-mono text-[10px] leading-tight text-gray-500">
+                          Y: {fmtQuote(kalshi.yes_bid, kalshi.yes_ask)}
                           &nbsp;·&nbsp;
-                          N: {kalshi.no_bid > 0 ? `${fmtCent(kalshi.no_bid)}/${fmtCent(kalshi.no_ask)}` : "—"}
+                          N: {fmtQuote(kalshi.no_bid, kalshi.no_ask)}
                         </div>
                       )}
                       {calc && (
-                        <div className="text-[10px] text-gray-600 mt-0.5">
+                        <div className="mt-0.5 text-[10px] leading-tight text-gray-600">
                           → {calc.kalshiAction === "YES" ? "Buy YES" : "Buy NO"} · ${calc.kalshiSpend.toFixed(2)}
                         </div>
                       )}
                     </td>
 
                     {/* Edge */}
-                    <td className="px-3 py-2 text-center">
+                    <td className="px-2 py-1 text-center align-top">
                       {edgeNet !== null ? (
                         <span
-                          className={`text-xs font-mono font-bold px-2 py-0.5 rounded ${
+                          className={`rounded px-1.5 py-[1px] font-mono text-[11px] font-bold ${
                             edgeNet > 0.02
                               ? "bg-green-900/50 text-green-300"
                               : edgeNet < -0.02
                                 ? "bg-red-900/50 text-red-300"
                                 : "bg-gray-700 text-gray-400"
                           }`}
-                          title={`Gross: ${edgeGross !== null ? (edgeGross > 0 ? "+" : "") + (edgeGross * 100).toFixed(1) + "%" : "—"} · Net after fees: ${edgeNet > 0 ? "+" : ""}${(edgeNet * 100).toFixed(1)}%`}
+                          title={poly && kalshi ? edgeTooltip(poly, kalshi, fees, yesMapping) : edgeUnavailableReason}
                         >
                           {edgeNet > 0 ? "+" : ""}{(edgeNet * 100).toFixed(1)}%
                         </span>
@@ -374,19 +436,24 @@ export function WhitelistedPanel({
                         <span className="text-gray-600 text-xs cursor-help" title={edgeUnavailableReason}>—</span>
                       )}
                       {edgeGross !== null && edgeNet !== null && (
-                        <div className="text-[10px] text-gray-600 mt-0.5 font-mono">
+                        <div className="mt-0.5 font-mono text-[10px] leading-tight text-gray-600">
                           gross {edgeGross > 0 ? "+" : ""}{(edgeGross * 100).toFixed(1)}%
                         </div>
                       )}
+                      {edgeCandidate && (
+                        <div className="mt-0.5 font-mono text-[9px] leading-tight text-gray-600">
+                          {edgeCandidate.polyAction} Poly / {edgeCandidate.kalshiAction} Kalshi
+                        </div>
+                      )}
                       {calc && (
-                        <div className={`text-[10px] mt-0.5 font-mono ${calc.netProfit > 0 ? "text-green-500" : "text-red-400"}`}>
+                        <div className={`mt-0.5 font-mono text-[10px] leading-tight ${calc.netProfit > 0 ? "text-green-500" : "text-red-400"}`}>
                           {calc.netProfit >= 0 ? "+" : ""}${calc.netProfit.toFixed(2)}
                         </div>
                       )}
                     </td>
 
                     {/* Closes */}
-                    <td className="px-3 py-2 text-right text-[11px] text-gray-400 whitespace-nowrap">
+                    <td className="px-2 py-1 text-right text-[11px] text-gray-400 whitespace-nowrap align-top">
                       <div className="flex flex-col gap-0.5 leading-tight">
                         <div title={`Polymarket closes ${formatDate(polyEndDate)}`}>
                           <span className="text-blue-500/80 mr-1">Poly</span>
@@ -396,12 +463,17 @@ export function WhitelistedPanel({
                           <span className="text-green-500/80 mr-1">Kalshi</span>
                           <span>{formatDate(kalshiEndDate)}</span>
                         </div>
+                        {settling.settling && settling.fullResolutionDate && (
+                          <div className="text-amber-200" title={settlingTitle(settling)}>
+                            Settling until {formatDate(settling.fullResolutionDate)}
+                          </div>
+                        )}
                       </div>
                     </td>
 
                     {/* Ideal / Bet Size */}
-                    <td className="px-3 py-2">
-                      <div className="flex items-center gap-2 whitespace-nowrap">
+                    <td className="px-2 py-1 align-top">
+                      <div className="flex items-center gap-1.5 whitespace-nowrap">
                         <div className="flex items-center gap-1 min-w-0 flex-1">
                           <span className="text-gray-500 text-xs shrink-0">$</span>
                           <input
@@ -413,14 +485,14 @@ export function WhitelistedPanel({
                             onChange={(e) =>
                               setBetSizes((prev) => ({ ...prev, [pair.id]: e.target.value }))
                             }
-                            className="w-full min-w-[90px] px-2 py-1 bg-gray-800 border border-gray-700 rounded text-xs text-right text-gray-100 placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
+                            className="w-full min-w-[82px] rounded border border-gray-700 bg-gray-800 px-2 py-0.5 text-right text-xs text-gray-100 placeholder-gray-600 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                           />
                         </div>
                         <button
                           onClick={() => handleScanDepth(pair)}
                           disabled={depthScanning[pair.id]}
                           title="Scan order book depth to find ideal bet size"
-                          className={`flex shrink-0 items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                          className={`flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
                             depthScanning[pair.id]
                               ? "bg-gray-700 text-gray-500 cursor-not-allowed"
                               : "bg-gray-700 hover:bg-gray-600 text-gray-400 hover:text-gray-200"
@@ -436,27 +508,43 @@ export function WhitelistedPanel({
                     </td>
 
                     {/* OPEN */}
-                    <td className="px-2 py-2 text-center">
+                    <td className="px-1.5 py-1 text-center align-top">
                       <button
                         onClick={() => poly && kalshi && handleOpenTrade(pair, poly, kalshi)}
                         disabled={!canOpen}
-                        title={!poly || !kalshi ? edgeUnavailableReason : !betValid ? "Enter a bet size first" : !hasEdge ? "No positive edge" : "Preview trade"}
-                        className={`px-2 py-1 rounded text-[11px] font-bold tracking-wide transition-colors whitespace-nowrap ${
+                        title={
+                          settling.settling
+                            ? settlingTitle(settling)
+                            : oldPair
+                              ? "Pair appears fully settled or stale expired"
+                            : !poly || !kalshi
+                              ? edgeUnavailableReason
+                              : !betValid
+                                ? "Enter a bet size first"
+                                : !hasEdge
+                                  ? "No positive edge"
+                                  : "Preview trade"
+                        }
+                        className={`rounded px-2 py-0.5 text-[10px] font-bold tracking-wide transition-colors whitespace-nowrap ${
                           canOpen
                             ? "bg-green-700 hover:bg-green-600 text-white"
+                            : settling.settling
+                              ? "border border-amber-800 bg-amber-950/40 text-amber-200 cursor-not-allowed"
+                              : oldPair
+                                ? "border border-gray-700 bg-gray-800 text-gray-500 cursor-not-allowed"
                             : "bg-gray-800 text-gray-600 cursor-not-allowed"
                         }`}
                       >
-                        OPEN
+                        {settling.settling ? "SETTLING" : oldPair ? "OLD" : "OPEN"}
                       </button>
                     </td>
 
                     {/* Remove */}
-                    <td className="px-1 py-2 text-center">
+                    <td className="px-1 py-1 text-center align-top">
                       <button
                         onClick={() => onRemovePair(pair.id)}
                         aria-label="Remove pair"
-                        className="inline-flex h-8 w-8 items-center justify-center rounded text-xl leading-none text-gray-500 transition-colors hover:bg-red-950/50 hover:text-red-300 focus:outline-none focus:ring-1 focus:ring-red-500"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded text-base leading-none text-gray-500 transition-colors hover:bg-red-950/50 hover:text-red-300 focus:outline-none focus:ring-1 focus:ring-red-500"
                         title="Remove pair"
                       >
                         ×
@@ -501,9 +589,10 @@ function DepthBadge({ result }: { result: DepthResult }) {
 
   const slippage = best?.slippage ?? 0;
   const edge = result.fee_adjusted ? best?.effective_net_edge : best?.effective_edge;
+  const inverse = result.yes_mapping === "kalshi_no";
   const levels = result.best_direction === "A"
-    ? Math.min(result.poly_yes_levels, result.kalshi_no_levels)
-    : Math.min(result.kalshi_yes_levels, result.poly_no_levels);
+    ? Math.min(result.poly_yes_levels, inverse ? result.kalshi_yes_levels : result.kalshi_no_levels)
+    : Math.min(inverse ? result.kalshi_no_levels : result.kalshi_yes_levels, result.poly_no_levels);
 
   const color = ideal >= 5000 ? "text-green-400" : ideal >= 1000 ? "text-yellow-400" : "text-orange-400";
   const label = ideal >= 1_000_000
@@ -518,7 +607,7 @@ function DepthBadge({ result }: { result: DepthResult }) {
     `Slippage at max: ${(slippage * 100).toFixed(2)}%`,
     `Shares: ${best?.max_shares?.toFixed(0) ?? "?"}`,
     `Order book levels: ${levels}`,
-    `Direction: ${result.best_direction === "A" ? "YES Poly + NO Kalshi" : "YES Kalshi + NO Poly"}`,
+    `Direction: ${depthDirectionLabel(result.best_direction, result.yes_mapping)}`,
   ].filter(Boolean).join("\n");
 
   return (
@@ -567,13 +656,14 @@ function TradePreviewModal({
   const [executionError, setExecutionError] = useState<string | null>(null);
   const executableContracts = Math.floor(calc.contracts);
   const executionCalc = executableContracts > 0
-    ? calcTradeForContracts(calc.direction, calc.polyAsk, calc.kalshiAsk, executableContracts, fees)
+    ? calcTradeForContracts(calc.direction, calc.polyAsk, calc.kalshiAsk, executableContracts, fees, pair.yesMapping, poly)
     : null;
   const displayCalc = executionCalc ?? calc;
   const minPolyContracts = calc.polyAsk > 0 ? Math.ceil(POLY_MIN_MARKET_BUY_DOLLARS / calc.polyAsk) : Infinity;
   const minTotalCost = Number.isFinite(minPolyContracts)
     ? minPolyContracts * (
-      calc.polyAsk * (1 + fees.polyFee) +
+      calc.polyAsk +
+      polyFeePerContract(calc.polyAsk, fees, poly) +
       calc.kalshiAsk +
       fees.kalshiFee * calc.kalshiAsk * (1 - calc.kalshiAsk)
     )
@@ -597,8 +687,9 @@ function TradePreviewModal({
       const statusRes = await fetch("/api/trades/status");
       const status = await statusRes.json().catch(() => null);
       if (!statusRes.ok || status?.execution_version !== EXPECTED_EXECUTION_VERSION) {
+        const actualVersion = typeof status?.execution_version === "string" ? status.execution_version : "unknown";
         throw new Error(
-          `Backend trading code is stale. Restart the backend; expected ${EXPECTED_EXECUTION_VERSION}.`,
+          `Backend trading code is stale. Restart the backend; expected ${EXPECTED_EXECUTION_VERSION}, got ${actualVersion}.`,
         );
       }
       const res = await fetch("/api/trades/open", {
@@ -619,6 +710,9 @@ function TradePreviewModal({
           max_leg_slippage: 0.01,
           liquidity_buffer: 0.75,
           allow_shrink: true,
+          poly_fee: fees.polyFee,
+          kalshi_fee: fees.kalshiFee,
+          min_net_edge: 0,
         }),
       });
 
@@ -649,6 +743,7 @@ function TradePreviewModal({
         kalshiTitle:     pair.kalshiTitle,
         kalshiEndDate:   kalshi.end_date ?? "",
         direction:       calc.direction,
+        yesMapping:      pair.yesMapping,
         polyAction:      calc.polyAction,
         kalshiAction:    calc.kalshiAction,
         polyEntryAsk:    polyPrice,
@@ -767,7 +862,7 @@ function TradePreviewModal({
               </div>
               <div className="flex items-center justify-between border-t border-gray-700 pt-2">
                 <div className="text-gray-400 text-xs">
-                  Poly fee (taker, {(fees.polyFee * 100).toFixed(1)}%)
+                  Poly fee ({displayCalc.polyFeeSource === "fallback" ? `fallback ${(fees.polyFee * 100).toFixed(1)}%` : "market schedule"})
                 </div>
                 <div className="text-red-400 font-mono text-xs">−${displayCalc.polyFeesPaid.toFixed(2)}</div>
               </div>
@@ -881,56 +976,121 @@ function TradePreviewModal({
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-/**
- * Net arb edge after properly-modelled entry-side fees.
- * fees=null → gross edge (no fee deduction).
- *
- * Polymarket: taker fee = polyFee × polyAsk (% of trade value).
- * Kalshi:     at-risk fee = kalshiFee × min(kalshiAsk, 1-kalshiAsk) per contract.
- * Both fees increase the effective entry cost; payout is always $1 per unit.
- */
-function computeEdge(poly: Market, kalshi: Market, fees: FeeConfig | null): number | null {
-  const pf = fees?.polyFee ?? 0;
-  const kf = fees?.kalshiFee ?? 0;
-
-  let edgeA: number | null = null;
-  let edgeB: number | null = null;
-
-  if (poly.yes_ask > 0 && kalshi.no_ask > 0) {
-    const polyEff   = poly.yes_ask * (1 + pf);
-    const kalshiEff = kalshi.no_ask + kf * kalshi.no_ask * (1 - kalshi.no_ask);
-    edgeA = 1 - polyEff - kalshiEff;
-  }
-  if (kalshi.yes_ask > 0 && poly.no_ask > 0) {
-    const kalshiEff = kalshi.yes_ask + kf * kalshi.yes_ask * (1 - kalshi.yes_ask);
-    const polyEff   = poly.no_ask * (1 + pf);
-    edgeB = 1 - kalshiEff - polyEff;
-  }
-
-  if (edgeA === null && edgeB === null) return null;
-  if (edgeA === null) return edgeB;
-  if (edgeB === null) return edgeA;
-  return Math.max(edgeA, edgeB);
+function computeEdge(
+  poly: Market,
+  kalshi: Market,
+  fees: FeeConfig | null,
+  yesMapping?: WhitelistedPair["yesMapping"],
+): number | null {
+  const best = bestEdgeCandidate(poly, kalshi, fees ?? { polyFee: 0, kalshiFee: 0 }, yesMapping);
+  return best?.netEdge ?? null;
 }
 
-function calcTrade(poly: Market, kalshi: Market, betSize: number, fees: FeeConfig): TradeCalc | null {
-  // Pick best direction by gross edge (fees don't change which direction wins)
-  const edgeA = poly.yes_ask > 0 && kalshi.no_ask > 0 ? 1 - poly.yes_ask - kalshi.no_ask : -Infinity;
-  const edgeB = kalshi.yes_ask > 0 && poly.no_ask > 0 ? 1 - kalshi.yes_ask - poly.no_ask : -Infinity;
+function bestEdgeCandidate(
+  poly: Market,
+  kalshi: Market,
+  fees: FeeConfig,
+  yesMapping?: WhitelistedPair["yesMapping"],
+): EdgeCandidate | null {
+  return edgeCandidates(poly, kalshi, fees, yesMapping)[0] ?? null;
+}
 
-  if (edgeA === -Infinity && edgeB === -Infinity) return null;
+function edgeCandidates(
+  poly: Market,
+  kalshi: Market,
+  fees: FeeConfig,
+  yesMapping?: WhitelistedPair["yesMapping"],
+): EdgeCandidate[] {
+  const candidates: EdgeCandidate[] = [];
+  for (const direction of ["A", "B"] as const) {
+    const { polyAction, kalshiAction } = actionsForDirection(direction, yesMapping);
+    const polyAsk = polyAction === "YES" ? poly.yes_ask : poly.no_ask;
+    const kalshiAsk = kalshiAction === "YES" ? kalshi.yes_ask : kalshi.no_ask;
+    if (polyAsk <= 0 || kalshiAsk <= 0) continue;
 
-  const useA = edgeA >= edgeB;
-  const polyAsk   = useA ? poly.yes_ask   : poly.no_ask;
-  const kalshiAsk = useA ? kalshi.no_ask  : kalshi.yes_ask;
+    candidates.push({
+      direction,
+      polyAction,
+      kalshiAction,
+      polyAsk,
+      kalshiAsk,
+      grossEdge: 1 - polyAsk - kalshiAsk,
+      netEdge: feeAdjustedEdge(polyAsk, kalshiAsk, fees, poly),
+      polyFeePerContract: polyFeePerContract(polyAsk, fees, poly),
+      polyFeeSource: polyFeeSource(poly),
+    });
+  }
+  return candidates.sort((a, b) => b.netEdge - a.netEdge);
+}
 
-  if (polyAsk <= 0 || kalshiAsk <= 0) return null;
+function feeAdjustedEdge(polyAsk: number, kalshiAsk: number, fees: FeeConfig, poly?: Market): number {
+  return 1 - polyAsk - polyFeePerContract(polyAsk, fees, poly) - (
+    kalshiAsk + fees.kalshiFee * kalshiAsk * (1 - kalshiAsk)
+  );
+}
+
+function numeric(value: unknown): number | null {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function coerceRate(value: unknown): number | null {
+  const parsed = numeric(value);
+  if (parsed === null) return null;
+  return Math.max(0, parsed > 1 ? parsed / 100 : parsed);
+}
+
+function polyFeeSchedule(poly?: Market): { rate: number; exponent: number; source: string } | null {
+  if (!poly) return null;
+  if (poly.fees_enabled === false) return { rate: 0, exponent: 0, source: "market_fees_disabled" };
+
+  const candidates = [
+    { raw: poly.poly_fee_info, source: poly.poly_fee_source || "clob_fd" },
+    { raw: poly.fee_schedule, source: "fee_schedule" },
+  ];
+  for (const candidate of candidates) {
+    if (!candidate.raw) continue;
+    const rate = coerceRate(candidate.raw.rate);
+    if (rate === null) continue;
+    const exponent = numeric(candidate.raw.exponent) ?? 0;
+    return { rate, exponent: Math.max(0, exponent), source: candidate.source };
+  }
+
+  const takerBaseFee = coerceRate(poly.taker_base_fee);
+  if (takerBaseFee !== null) return { rate: takerBaseFee, exponent: 0, source: "market_fee_rate" };
+  return null;
+}
+
+function polyFeePerContract(polyAsk: number, fees: FeeConfig, poly?: Market): number {
+  if (polyAsk <= 0) return 0;
+  const schedule = polyFeeSchedule(poly);
+  if (schedule) return schedule.rate * Math.pow(polyAsk * (1 - polyAsk), schedule.exponent);
+  return polyAsk * Math.max(0, fees.polyFee);
+}
+
+function polyFeeSource(poly?: Market): string {
+  return polyFeeSchedule(poly)?.source ?? "fallback";
+}
+
+function calcTrade(
+  poly: Market,
+  kalshi: Market,
+  betSize: number,
+  fees: FeeConfig,
+  yesMapping?: WhitelistedPair["yesMapping"],
+): TradeCalc | null {
+  const best = bestEdgeCandidate(poly, kalshi, fees, yesMapping);
+  if (!best) return null;
+
+  const { direction, polyAction, kalshiAction, polyAsk, kalshiAsk, grossEdge, netEdge } = best;
 
   // Kalshi fee basis: P × (1-P) per contract (bell curve, max 0.25 at 50¢)
   const kalshiFeeBasis = kalshiAsk * (1 - kalshiAsk);
 
   // Effective entry costs including fees
-  const polyEffCost   = polyAsk * (1 + fees.polyFee);
+  const polyFeeAmount = best.polyFeePerContract ?? polyFeePerContract(polyAsk, fees, poly);
+  const polyEffCost   = polyAsk + polyFeeAmount;
   const kalshiEffCost = kalshiAsk + fees.kalshiFee * kalshiFeeBasis;
   const totalEffCost  = polyEffCost + kalshiEffCost;
 
@@ -938,7 +1098,7 @@ function calcTrade(poly: Market, kalshi: Market, betSize: number, fees: FeeConfi
   const units = betSize / totalEffCost;
 
   // Fee breakdown
-  const polyFeesPaid   = units * polyAsk * fees.polyFee;
+  const polyFeesPaid   = units * polyFeeAmount;
   const kalshiFeesPaid = units * fees.kalshiFee * kalshiFeeBasis;
   const totalFees      = polyFeesPaid + kalshiFeesPaid;
 
@@ -955,11 +1115,15 @@ function calcTrade(poly: Market, kalshi: Market, betSize: number, fees: FeeConfi
   const netProfitPct = (netProfit / betSize) * 100;
 
   return {
-    direction:     useA ? "A" : "B",
-    polyAction:    useA ? "YES" : "NO",
-    kalshiAction:  useA ? "NO"  : "YES",
+    direction,
+    polyAction,
+    kalshiAction,
     polyAsk,
     kalshiAsk,
+    grossEdge,
+    netEdge,
+    polyFeePerContract: polyFeeAmount,
+    polyFeeSource: best.polyFeeSource,
     contracts: units,
     polySpend,
     kalshiSpend,
@@ -980,10 +1144,13 @@ function calcTradeForContracts(
   kalshiAsk: number,
   contracts: number,
   fees: FeeConfig,
+  yesMapping?: WhitelistedPair["yesMapping"],
+  poly?: Market,
 ): TradeCalc | null {
   if (contracts <= 0 || polyAsk <= 0 || kalshiAsk <= 0) return null;
   const kalshiFeeBasis = kalshiAsk * (1 - kalshiAsk);
-  const polyFeesPaid = contracts * polyAsk * fees.polyFee;
+  const polyFeeAmount = polyFeePerContract(polyAsk, fees, poly);
+  const polyFeesPaid = contracts * polyFeeAmount;
   const kalshiFeesPaid = contracts * fees.kalshiFee * kalshiFeeBasis;
   const totalFees = polyFeesPaid + kalshiFeesPaid;
   const polySpend = contracts * polyAsk + polyFeesPaid;
@@ -992,12 +1159,18 @@ function calcTradeForContracts(
   const grossProfit = contracts * (1 - polyAsk - kalshiAsk);
   const netProfit = contracts - totalCost;
 
+  const { polyAction, kalshiAction } = actionsForDirection(direction, yesMapping);
+
   return {
     direction,
-    polyAction: direction === "A" ? "YES" : "NO",
-    kalshiAction: direction === "A" ? "NO" : "YES",
+    polyAction,
+    kalshiAction,
     polyAsk,
     kalshiAsk,
+    grossEdge: 1 - polyAsk - kalshiAsk,
+    netEdge: contracts > 0 ? netProfit / contracts : 0,
+    polyFeePerContract: polyFeeAmount,
+    polyFeeSource: polyFeeSource(poly),
     contracts,
     polySpend,
     kalshiSpend,
@@ -1016,9 +1189,104 @@ function fmtCent(value: number): string {
   return `${Math.round(value * 100)}¢`;
 }
 
+function fmtQuote(bid: number, ask: number): string {
+  if (bid <= 0 && ask <= 0) return "—";
+  const bidText = bid > 0 ? fmtCent(bid) : "0¢";
+  const askText = ask > 0 ? fmtCent(ask) : "—";
+  return `${bidText}/${askText}`;
+}
+
 function fmtDollar(value: number): string {
   if (!Number.isFinite(value)) return "unknown";
   return `$${value.toFixed(2)}`;
+}
+
+function edgeTooltip(
+  poly: Market,
+  kalshi: Market,
+  fees: FeeConfig,
+  yesMapping?: WhitelistedPair["yesMapping"],
+): string {
+  const candidates = edgeCandidates(poly, kalshi, fees, yesMapping);
+  const byDirection = new Map(candidates.map((candidate) => [candidate.direction, candidate]));
+  const line = (direction: "A" | "B") => {
+    const candidate = byDirection.get(direction);
+    const label = `${direction}: ${depthDirectionLabel(direction, normalizedYesMapping(yesMapping))}`;
+    if (!candidate) return `${label}: missing ask price`;
+    return [
+      label,
+      `gross ${formatSignedPercent(candidate.grossEdge)}`,
+      `net ${formatSignedPercent(candidate.netEdge)}`,
+      `asks ${fmtCent(candidate.polyAsk)} + ${fmtCent(candidate.kalshiAsk)}`,
+    ].join(" | ");
+  };
+
+  const best = candidates[0];
+  return [
+    best
+      ? `Best: ${best.direction} (${best.polyAction} Poly / ${best.kalshiAction} Kalshi)`
+      : "No complete buyable direction",
+    line("A"),
+    line("B"),
+  ].join("\n");
+}
+
+function formatSignedPercent(value: number): string {
+  return `${value > 0 ? "+" : ""}${(value * 100).toFixed(1)}%`;
+}
+
+function normalizedYesMapping(value?: WhitelistedPair["yesMapping"]): "kalshi_yes" | "kalshi_no" {
+  return value === "kalshi_no" ? "kalshi_no" : "kalshi_yes";
+}
+
+function actionsForDirection(
+  direction: "A" | "B",
+  yesMapping?: WhitelistedPair["yesMapping"],
+): { polyAction: "YES" | "NO"; kalshiAction: "YES" | "NO" } {
+  if (normalizedYesMapping(yesMapping) === "kalshi_no") {
+    return direction === "A"
+      ? { polyAction: "YES", kalshiAction: "YES" }
+      : { polyAction: "NO", kalshiAction: "NO" };
+  }
+  return direction === "A"
+    ? { polyAction: "YES", kalshiAction: "NO" }
+    : { polyAction: "NO", kalshiAction: "YES" };
+}
+
+function depthDirectionLabel(direction: "A" | "B", yesMapping?: "kalshi_yes" | "kalshi_no"): string {
+  const { polyAction, kalshiAction } = actionsForDirection(direction, yesMapping);
+  return `${polyAction} Poly + ${kalshiAction} Kalshi`;
+}
+
+function isOldPair(poly?: Market, kalshi?: Market): boolean {
+  if (getSettlingState(poly, kalshi, poly?.end_date ?? "", kalshi?.end_date ?? "").settling) {
+    return true;
+  }
+
+  if ((hasMarketClosed(poly) && terminalOutcome(poly)) || (hasMarketClosed(kalshi) && terminalOutcome(kalshi))) {
+    return true;
+  }
+
+  if (isPastClosedMarket(poly) || isPastClosedMarket(kalshi)) {
+    return true;
+  }
+
+  return false;
+}
+
+function isPastClosedMarket(market?: Market): boolean {
+  return hasMarketClosed(market);
+}
+
+function settlingTitle(settling: SettlingState): string {
+  const settled = settling.settledVenue ? venueLabel(settling.settledVenue) : "One venue";
+  const waiting = settling.waitingVenue ? venueLabel(settling.waitingVenue) : "the other venue";
+  const date = settling.fullResolutionDate ? ` on ${formatDate(settling.fullResolutionDate)}` : "";
+  return `${settled} appears resolved; waiting for ${waiting} full resolution${date}. Profit indicators are not updated from this theoretical state.`;
+}
+
+function venueLabel(venue: "polymarket" | "kalshi") {
+  return venue === "polymarket" ? "Polymarket" : "Kalshi";
 }
 
 function formatTradeError(detail: unknown, status: number): string {

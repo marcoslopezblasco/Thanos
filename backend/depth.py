@@ -10,6 +10,7 @@ import asyncio
 import json
 from collections.abc import Callable
 import httpx
+from arb_math import poly_fee_per_contract, poly_fee_source
 from kalshi import _build_auth_headers
 
 CLOB_BASE = "https://clob.polymarket.com"
@@ -112,12 +113,31 @@ def _kalshi_fee(price: float, fee_rate: float) -> float:
     return fee_rate * price * (1 - price)
 
 
-def _fee_adjusted_edge(poly_ask: float, kalshi_ask: float, poly_fee: float, kalshi_fee: float) -> float:
-    return 1 - poly_ask * (1 + poly_fee) - (kalshi_ask + _kalshi_fee(kalshi_ask, kalshi_fee))
+def _fee_adjusted_edge(
+    poly_ask: float,
+    kalshi_ask: float,
+    poly_fee: float,
+    kalshi_fee: float,
+    poly_market: dict | None = None,
+) -> float:
+    return 1 - poly_ask - poly_fee_per_contract(poly_ask, poly_fee, poly_market) - (
+        kalshi_ask + _kalshi_fee(kalshi_ask, kalshi_fee)
+    )
 
 
-def _fee_adjusted_cost(poly_ask: float, kalshi_ask: float, poly_fee: float, kalshi_fee: float) -> float:
-    return poly_ask * (1 + poly_fee) + kalshi_ask + _kalshi_fee(kalshi_ask, kalshi_fee)
+def _fee_adjusted_cost(
+    poly_ask: float,
+    kalshi_ask: float,
+    poly_fee: float,
+    kalshi_fee: float,
+    poly_market: dict | None = None,
+) -> float:
+    return (
+        poly_ask
+        + poly_fee_per_contract(poly_ask, poly_fee, poly_market)
+        + kalshi_ask
+        + _kalshi_fee(kalshi_ask, kalshi_fee)
+    )
 
 
 def _max_shares_at_threshold(
@@ -191,6 +211,8 @@ def analyse_depth_from_books(
     max_bet_dollars: float = 100_000.0,
     poly_fee: float = 0.0,
     kalshi_fee: float = 0.0,
+    yes_mapping: str = "kalshi_yes",
+    poly_market: dict | None = None,
 ) -> dict:
     """Run ideal-size analysis from already available order-book snapshots."""
     poly_yes_asks = poly_yes_book["asks"]
@@ -209,21 +231,24 @@ def analyse_depth_from_books(
     results = {}
 
     fee_adjusted = poly_fee > 0 or kalshi_fee > 0
+    inverse = yes_mapping == "kalshi_no"
 
-    for direction, leg_a_orders, leg_b_orders, leg_a_name, leg_b_name, a_best, b_best, edge_fn, cost_fn in [
-        ("A",  # buy YES Poly + NO Kalshi
-         poly_yes_asks, kalshi_no_asks,
-         "poly_yes", "kalshi_no",
-         poly_yes_best, kalshi_no_best,
-         lambda poly_ask, kalshi_ask: _fee_adjusted_edge(poly_ask, kalshi_ask, poly_fee, kalshi_fee),
-         lambda poly_ask, kalshi_ask: _fee_adjusted_cost(poly_ask, kalshi_ask, poly_fee, kalshi_fee)),
-        ("B",  # buy YES Kalshi + NO Poly
-         kalshi_yes_asks, poly_no_asks,
-         "kalshi_yes", "poly_no",
-         kalshi_yes_best, poly_no_best,
-         lambda kalshi_ask, poly_ask: _fee_adjusted_edge(poly_ask, kalshi_ask, poly_fee, kalshi_fee),
-         lambda kalshi_ask, poly_ask: _fee_adjusted_cost(poly_ask, kalshi_ask, poly_fee, kalshi_fee)),
-    ]:
+    directions = [
+        ("A",
+         poly_yes_asks, kalshi_yes_asks if inverse else kalshi_no_asks,
+         "poly_yes", "kalshi_yes" if inverse else "kalshi_no",
+         poly_yes_best, kalshi_yes_best if inverse else kalshi_no_best,
+         lambda poly_ask, kalshi_ask: _fee_adjusted_edge(poly_ask, kalshi_ask, poly_fee, kalshi_fee, poly_market),
+         lambda poly_ask, kalshi_ask: _fee_adjusted_cost(poly_ask, kalshi_ask, poly_fee, kalshi_fee, poly_market)),
+        ("B",
+         kalshi_no_asks if inverse else kalshi_yes_asks, poly_no_asks,
+         "kalshi_no" if inverse else "kalshi_yes", "poly_no",
+         kalshi_no_best if inverse else kalshi_yes_best, poly_no_best,
+         lambda kalshi_ask, poly_ask: _fee_adjusted_edge(poly_ask, kalshi_ask, poly_fee, kalshi_fee, poly_market),
+         lambda kalshi_ask, poly_ask: _fee_adjusted_cost(poly_ask, kalshi_ask, poly_fee, kalshi_fee, poly_market)),
+    ]
+
+    for direction, leg_a_orders, leg_b_orders, leg_a_name, leg_b_name, a_best, b_best, edge_fn, cost_fn in directions:
         if a_best is None or b_best is None:
             results[direction] = {"ideal_bet": 0, "reason": "missing prices"}
             continue
@@ -296,7 +321,9 @@ def analyse_depth_from_books(
         "kalshi_no_levels": len(kalshi_no_asks),
         "fee_adjusted": fee_adjusted,
         "poly_fee": poly_fee,
+        "poly_fee_source": poly_fee_source(poly_market),
         "kalshi_fee": kalshi_fee,
+        "yes_mapping": "kalshi_no" if inverse else "kalshi_yes",
     }
 
 
@@ -308,6 +335,8 @@ async def analyse_depth(
     max_bet_dollars: float = 100_000.0,
     poly_fee: float = 0.0,
     kalshi_fee: float = 0.0,
+    yes_mapping: str = "kalshi_yes",
+    poly_market: dict | None = None,
 ) -> dict:
     """
     Fetch order books for both markets and return ideal bet-size analysis.
@@ -331,6 +360,8 @@ async def analyse_depth(
         max_bet_dollars=max_bet_dollars,
         poly_fee=poly_fee,
         kalshi_fee=kalshi_fee,
+        yes_mapping=yes_mapping,
+        poly_market=poly_market,
     )
     result["source"] = "rest"
     return result

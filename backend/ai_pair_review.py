@@ -642,6 +642,12 @@ def _heuristic_review(
     poly_tie_policy = str(poly_features.get("tie_policy") or "")
     kalshi_tie_policy = str(kalshi_features.get("tie_policy") or "")
     tie_policy_mismatch = bool(poly_tie_policy and kalshi_tie_policy and poly_tie_policy != kalshi_tie_policy)
+    prop_conflict = _props_conflict(poly_features["props"], kalshi_features["props"])
+    fixture_conflict = _fixture_conflict(poly_features, kalshi_features)
+    line_conflict = _line_conflict(poly_features, kalshi_features)
+    stage_conflict = _stage_conflict(poly_features, kalshi_features)
+    period_conflict = _period_conflict(poly_features["periods"], kalshi_features["periods"])
+    entity_required_missing = _entity_required_but_missing(poly_features, kalshi_features, bool(shared_entities))
 
     fallback_flags = [fallback_reason] if isinstance(fallback_reason, str) else fallback_reason
     risk_flags = ["heuristic_fallback", *[flag for flag in fallback_flags if flag]]
@@ -651,6 +657,54 @@ def _heuristic_review(
         yes_mapping = "unknown"
         summary = "Local heuristic: same event family, but different exact scoreline."
         settlement = f"The extracted score signatures differ ({poly_score} vs {kalshi_score}), so these exact-score markets cannot settle together."
+    elif prop_conflict:
+        verdict = "related_not_analog"
+        confidence = 0.9
+        yes_mapping = "unknown"
+        summary = "Local heuristic: same broad event family, but different proposition type."
+        settlement = (
+            f"The extracted proposition tags differ ({sorted(poly_features['props'])} vs "
+            f"{sorted(kalshi_features['props'])}), so these markets should not be treated as arbitrage counterparts."
+        )
+    elif fixture_conflict:
+        verdict = "related_not_analog"
+        confidence = 0.9
+        yes_mapping = "unknown"
+        summary = "Local heuristic: same market shape, but different fixture."
+        settlement = (
+            f"The extracted fixtures differ ({poly_features.get('matchup') or 'unknown'} vs "
+            f"{kalshi_features.get('matchup') or 'unknown'}), so the markets should not be treated as counterparts."
+        )
+    elif line_conflict:
+        verdict = "related_not_analog"
+        confidence = 0.88
+        yes_mapping = "unknown"
+        summary = "Local heuristic: same market type, but different line."
+        settlement = f"The extracted lines differ ({poly_features.get('line')} vs {kalshi_features.get('line')})."
+    elif stage_conflict:
+        verdict = "related_not_analog"
+        confidence = 0.88
+        yes_mapping = "unknown"
+        summary = "Local heuristic: same competition/entity family, but different tournament stage."
+        settlement = (
+            f"The extracted stages differ ({sorted(poly_features['stages'])} vs "
+            f"{sorted(kalshi_features['stages'])})."
+        )
+    elif period_conflict:
+        verdict = "related_not_analog"
+        confidence = 0.86
+        yes_mapping = "unknown"
+        summary = "Local heuristic: same event family, but different time period."
+        settlement = (
+            f"The extracted time periods differ ({sorted(poly_features['periods'])} vs "
+            f"{sorted(kalshi_features['periods'])})."
+        )
+    elif entity_required_missing:
+        verdict = "related_not_analog"
+        confidence = 0.84
+        yes_mapping = "unknown"
+        summary = "Local heuristic: entity-specific markets do not share the same entity."
+        settlement = "Both markets are entity-specific, but no shared team/player/entity was detected."
     elif tie_policy_mismatch and shared_entities and shared_competitions:
         verdict = "related_not_analog"
         confidence = 0.93
@@ -737,14 +791,21 @@ def _market_features(market: dict[str, Any]) -> dict[str, Any]:
     rules_text = _normalize_text(str(market.get("rules") or ""))
     text = f"{title_text} {rules_text}".strip()
     title_kind = _extract_kind(title_text)
+    kind = title_kind if title_kind != "generic" else _extract_kind(text)
+    matchup = _extract_matchup(title_text) or _extract_matchup(text)
     return {
         "entities": set(_extract_entities(text)),
         "competitions": set(_extract_competitions(text)),
         "years": set(re.findall(r"\b20[2-9][0-9]\b", text)),
         "gender": _extract_gender(title_text) or _extract_gender(text),
-        "kind": title_kind if title_kind != "generic" else _extract_kind(text),
+        "kind": kind,
+        "matchup": matchup,
         "score": _extract_score_signature(raw_title, raw_full_text),
         "tie_policy": _extract_tie_policy(text),
+        "props": _extract_props(text, kind, title_text, matchup),
+        "stages": set(_extract_stages(text)),
+        "periods": set(_extract_periods(text)),
+        "line": _extract_line(text),
     }
 
 
@@ -786,6 +847,23 @@ def _extract_entities_ordered(text: str) -> list[str]:
     return [entity for _, entity in sorted(found)]
 
 
+def _extract_matchup(text: str) -> tuple[str, str] | None:
+    match = re.search(
+        r"\b(.{2,80}?)\s+(?:vs?|versus|at|@)\s+(.{2,80}?)(?=\s+(?:winner|moneyline|to advance|advance|o u|over under|total|totals|spread|handicap|first half|second half|will|market)\b|$)",
+        text,
+    )
+    if match:
+        left_entities = _extract_entities_ordered(match.group(1))
+        right_entities = _extract_entities_ordered(match.group(2))
+        if left_entities and right_entities and left_entities[-1] != right_entities[0]:
+            return (left_entities[-1], right_entities[0])
+
+    entities = _extract_entities_ordered(text)
+    if len(entities) >= 2 and re.search(r"\b(?:between|vs?|versus|matchup|game)\b", text):
+        return (entities[0], entities[1])
+    return None
+
+
 def _extract_competitions(text: str) -> list[str]:
     competitions: list[str] = []
     if re.search(r"\bwomens world cup\b", text):
@@ -814,6 +892,24 @@ def _extract_gender(text: str) -> str:
 def _extract_kind(text: str) -> str:
     if re.search(r"\b(exact score|correct score|final score|score be)\b", text) and re.search(r"\b\d{1,2}\s+\d{1,2}\b|\b\d{1,2}\s*-\s*\d{1,2}\b", text):
         return "exact_score"
+    if re.search(r"\b(delay|delayed|weather delay|weather)\b", text) and re.search(r"\b(delay|delayed|postponed due to weather)\b", text):
+        return "delay"
+    if re.search(r"\b(no goal|no goals|goalless|0\s*-\s*0)\b", text) and re.search(r"\b(scored?|score|final score)\b", text):
+        return "no_goal"
+    if re.search(r"\bboth teams (?:to )?score\b|\bbtts\b", text):
+        return "both_teams_score"
+    if re.search(r"\b(first goalscorer|first goal scorer|score the first goal|records? the first goal)\b", text):
+        return "player_first_goal"
+    if re.search(r"\b(starts?|starter|starting lineup|starting line up)\b", text):
+        return "player_start"
+    if re.search(r"\b(assists?|records? \d+\+? assists?)\b", text):
+        return "player_assist"
+    if re.search(r"\b(top goalscorer|golden boot|lead .* goals|most goals)\b", text):
+        return "top_scorer"
+    if re.search(r"\b(records?|scores?|score)\s+(?:at least\s+)?\d+\+?\s+goals?\b|\b\d+\+\s+goals?\b", text):
+        return "player_goal"
+    if re.search(r"\bwins?\s+by\s+(?:more than|at least)?\s*\d+(?:\.\d+)?\s+goals?\b", text):
+        return "spread"
     if re.search(r"\bbest performing host\b|\bfurthest advancing host\b|\bhost nation\b", text):
         return "best_host"
     if re.search(r"\bannounced as (?:a )?hosts?\b|\bwho will host\b|\bhost for the\b", text):
@@ -822,6 +918,8 @@ def _extract_kind(text: str) -> str:
         return "regional_winner"
     if re.search(r"\beliminated\b|\belimination\b|\bknocked out\b|\bfail to advance\b", text):
         return "elimination"
+    if re.search(r"\b(advance|advances|advancing|qualify|qualifies|victory)\b", text) and re.search(r"\b(extra time|penalt(?:y|ies)|shootout|regulation time)\b", text):
+        return "advancement_method"
     if re.search(r"\badvance\b|\badvancing\b|\bqualify\b|\bqualifies\b", text):
         return "advance"
     if re.search(r"\bover\b|\bunder\b|\btotal\b", text):
@@ -841,6 +939,268 @@ def _extract_tie_policy(text: str) -> str:
     if re.search(r"\bmore total wins\b|\bmore total goals\b|\bconceded fewer\b|\balphabetically\b", text):
         return "single_winner_tiebreak"
     return ""
+
+
+def _extract_props(
+    text: str,
+    kind: str,
+    title: str = "",
+    matchup: tuple[str, str] | None = None,
+) -> set[str]:
+    props: set[str] = set()
+    kind_to_prop = {
+        "exact_score": "exact_score",
+        "advance": "advance",
+        "advancement_method": "advancement_method",
+        "delay": "delay",
+        "elimination": "elimination",
+        "spread": "margin",
+        "total": "total",
+        "winner": "winner",
+        "top_scorer": "top_scorer",
+        "player_goal": "player_goals",
+        "player_assist": "player_assists",
+        "player_first_goal": "first_goal",
+        "player_start": "starter",
+        "both_teams_score": "both_teams_score",
+        "no_goal": "no_goal",
+    }
+    if kind in kind_to_prop:
+        props.add(kind_to_prop[kind])
+    if kind == "total":
+        props.update(_extract_total_scope_tags(title, text, matchup))
+    if re.search(r"\b(no goal|no goals|goalless)\b", text):
+        props.add("no_goal")
+    if re.search(r"\bboth teams (?:to )?score\b|\bbtts\b", text):
+        props.add("both_teams_score")
+    if re.search(r"\b(first goalscorer|first goal scorer|score the first goal|records? the first goal)\b", text):
+        props.add("first_goal")
+    if re.search(r"\b(starts?|starter|starting lineup|starting line up)\b", text):
+        props.add("starter")
+    if re.search(r"\bassists?\b", text):
+        props.add("player_assists")
+    if re.search(r"\b(top goalscorer|golden boot|lead .* goals|most goals)\b", text):
+        props.add("top_scorer")
+    if re.search(r"\b(records?|scores?|score)\s+(?:at least\s+)?\d+\+?\s+goals?\b|\b\d+\+\s+goals?\b", text):
+        props.add("player_goals")
+    if re.search(r"\bwins?\s+by\s+(?:more than|at least)?\s*\d+(?:\.\d+)?\s+goals?\b", text):
+        props.add("margin")
+    if kind == "advancement_method":
+        if re.search(r"\bextra time\b", title) or re.search(r"\bvia victory in extra time\b", text):
+            props.add("method_extra_time")
+        if re.search(r"\bpenalt(?:y|ies)(?: shootout)?\b|\bshootout\b", title) or re.search(r"\bvia victory in penalty shootout\b", text):
+            props.add("method_penalty_shootout")
+        if re.search(r"\bregulation time\b", title) or re.search(r"\bvia victory in regulation time\b", text):
+            props.add("method_regulation")
+    return props
+
+
+def _extract_total_scope_tags(
+    title: str,
+    text: str,
+    matchup: tuple[str, str] | None,
+) -> set[str]:
+    props: set[str] = set()
+    subject_title = _strip_leading_matchup(title, matchup) if matchup else title
+    entity_pool = list(dict.fromkeys([*(matchup or ()), *_extract_entities(title)]))
+    team_subjects: set[str] = set()
+
+    for entity in entity_pool:
+        entity_pattern = _entity_regex(entity)
+        title_team_total = re.search(
+            rf"\b{entity_pattern}\b\s+(?:(?:first|second)\s+half\s+)?(?:o u|over under|over|under)\s*[0-9]",
+            subject_title,
+        )
+        rules_team_total = re.search(
+            rf"\b{entity_pattern}\b\s+(?:s\s+)?score(?:s|d)?\b|\bbased solely on\s+{entity_pattern}\b",
+            text,
+        )
+        if title_team_total or rules_team_total:
+            team_subjects.add(entity)
+
+    if team_subjects:
+        props.add("team_total")
+        props.update(f"team_total:{entity}" for entity in team_subjects)
+    else:
+        props.add("match_total")
+    return props
+
+
+def _strip_leading_matchup(title: str, matchup: tuple[str, str] | None) -> str:
+    if not matchup:
+        return title
+    first = _entity_regex(matchup[0])
+    second = _entity_regex(matchup[1])
+    return re.sub(
+        rf"^.*?\b{first}\b\s+(?:vs?|versus|at|@)\s+\b{second}\b\s*[:.\-]?\s*",
+        "",
+        title,
+        count=1,
+    )
+
+
+def _entity_regex(entity: str) -> str:
+    return r"\s+".join(re.escape(part) for part in entity.replace("_", " ").split())
+
+
+def _extract_stages(text: str) -> list[str]:
+    stages: list[str] = []
+    checks = [
+        (r"\b(round of 16|last 16)\b", "round_16"),
+        (r"\bquarter(?:-| )?finals?\b|\bqf\b", "quarterfinal"),
+        (r"\bsemi(?:-| )?finals?\b|\bsf\b", "semifinal"),
+        (r"\bfinals?\b", "final"),
+    ]
+    for pattern, stage in checks:
+        if re.search(pattern, text) and stage not in stages:
+            stages.append(stage)
+    return stages
+
+
+def _extract_periods(text: str) -> list[str]:
+    periods: list[str] = []
+    checks = [
+        (r"\b(first half|1st half)\b", "first_half"),
+        (r"\b(second half|2nd half)\b", "second_half"),
+        (r"\b(final score|90 minutes|regulation|entire game|full match|full tournament)\b", "full_event"),
+    ]
+    for pattern, period in checks:
+        if re.search(pattern, text) and period not in periods:
+            periods.append(period)
+    return periods
+
+
+def _extract_line(text: str) -> float | None:
+    patterns = [
+        r"\b(?:o u|over under|total|totals|over|under)\s*([0-9]+(?:\.[0-9]+)?)",
+        r"\bwins?\s+by\s+(?:more than|at least)?\s*([0-9]+(?:\.[0-9]+)?)\s+goals?\b",
+        r"\b([0-9]+(?:\.[0-9]+)?)\s*(?:goals|points|runs|total)\b",
+        r"\b(?:spread|handicap|line)\s*(-?[0-9]+(?:\.[0-9]+)?)",
+        r"\(\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*\)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if not match:
+            continue
+        try:
+            return float(match.group(1))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _props_conflict(poly_props: set[str], kalshi_props: set[str]) -> bool:
+    if not poly_props or not kalshi_props or poly_props & kalshi_props:
+        poly_team_totals = _specific_props(poly_props, "team_total:")
+        kalshi_team_totals = _specific_props(kalshi_props, "team_total:")
+        if "team_total" in poly_props and "team_total" in kalshi_props and poly_team_totals and kalshi_team_totals:
+            return not bool(poly_team_totals & kalshi_team_totals)
+        if ("team_total" in poly_props and "match_total" in kalshi_props) or (
+            "match_total" in poly_props and "team_total" in kalshi_props
+        ):
+            return True
+        poly_methods = _specific_props(poly_props, "method_")
+        kalshi_methods = _specific_props(kalshi_props, "method_")
+        if "advancement_method" in poly_props and "advancement_method" in kalshi_props and poly_methods and kalshi_methods:
+            return not bool(poly_methods & kalshi_methods)
+        return False
+    hard = {
+        "advance",
+        "advancement_method",
+        "delay",
+        "elimination",
+        "exact_score",
+        "match_total",
+        "margin",
+        "team_total",
+        "total",
+        "winner",
+        "top_scorer",
+        "player_goals",
+        "player_assists",
+        "first_goal",
+        "starter",
+        "both_teams_score",
+        "no_goal",
+    }
+    return bool(poly_props & hard and kalshi_props & hard)
+
+
+def _specific_props(props: set[str], prefix: str) -> set[str]:
+    return {prop for prop in props if prop.startswith(prefix)}
+
+
+def _fixture_conflict(poly_features: dict[str, Any], kalshi_features: dict[str, Any]) -> bool:
+    if not _is_fixture_scoped(poly_features) or not _is_fixture_scoped(kalshi_features):
+        return False
+    poly_matchup = poly_features.get("matchup")
+    kalshi_matchup = kalshi_features.get("matchup")
+    if poly_matchup and kalshi_matchup:
+        return set(poly_matchup) != set(kalshi_matchup)
+    if poly_matchup and not kalshi_matchup:
+        return not set(poly_matchup) <= set(kalshi_features.get("entities") or set())
+    if kalshi_matchup and not poly_matchup:
+        return not set(kalshi_matchup) <= set(poly_features.get("entities") or set())
+    return False
+
+
+def _is_fixture_scoped(features: dict[str, Any]) -> bool:
+    props = features.get("props") or set()
+    if props & {"match_total", "team_total", "advancement_method", "delay"}:
+        return True
+    return features.get("kind") in {
+        "exact_score",
+        "both_teams_score",
+        "no_goal",
+        "spread",
+        "total",
+        "draw",
+        "winner",
+    }
+
+
+def _line_conflict(poly_features: dict[str, Any], kalshi_features: dict[str, Any]) -> bool:
+    poly_line = poly_features.get("line")
+    kalshi_line = kalshi_features.get("line")
+    if poly_line is None or kalshi_line is None:
+        return False
+    line_sensitive = {"spread", "total", "player_goal", "player_assist"}
+    if poly_features.get("kind") not in line_sensitive and kalshi_features.get("kind") not in line_sensitive:
+        return False
+    if poly_features.get("kind") == "spread" and kalshi_features.get("kind") == "spread":
+        return abs(abs(float(poly_line)) - abs(float(kalshi_line))) > 0.01
+    return abs(float(poly_line) - float(kalshi_line)) > 0.01
+
+
+def _stage_conflict(poly_features: dict[str, Any], kalshi_features: dict[str, Any]) -> bool:
+    poly_stages = poly_features.get("stages") or set()
+    kalshi_stages = kalshi_features.get("stages") or set()
+    if not poly_stages or not kalshi_stages or poly_stages & kalshi_stages:
+        return False
+    return poly_features.get("kind") in {"advance", "elimination"} or kalshi_features.get("kind") in {"advance", "elimination"}
+
+
+def _period_conflict(poly_periods: set[str], kalshi_periods: set[str]) -> bool:
+    if not poly_periods or not kalshi_periods:
+        return False
+    return not bool(poly_periods & kalshi_periods)
+
+
+def _entity_required_but_missing(poly_features: dict[str, Any], kalshi_features: dict[str, Any], shared_entity: bool) -> bool:
+    if shared_entity:
+        return False
+    entity_specific = {
+        "advance",
+        "elimination",
+        "player_goal",
+        "player_assist",
+        "player_first_goal",
+        "player_start",
+        "top_scorer",
+        "winner",
+        "spread",
+    }
+    return poly_features.get("kind") in entity_specific and kalshi_features.get("kind") in entity_specific
 
 
 def _heuristic_kind_score(poly_kind: str, kalshi_kind: str) -> float:

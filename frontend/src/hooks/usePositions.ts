@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import type { ArbitragePosition } from "../types";
 
 const LEGACY_STORAGE_KEY = "thanos:positions";
-const MIGRATED_KEY = "thanos:positions:migrated";
+const MIGRATED_KEY = "arbitroly:positions:migrated";
+const LEGACY_MIGRATED_KEY = "thanos:positions:migrated";
 
 function readLegacyPositions(): ArbitragePosition[] {
   try {
@@ -25,7 +26,7 @@ export function usePositions() {
 
   useEffect(() => {
     async function load() {
-      if (localStorage.getItem(MIGRATED_KEY) !== "true") {
+      if (localStorage.getItem(MIGRATED_KEY) !== "true" && localStorage.getItem(LEGACY_MIGRATED_KEY) !== "true") {
         const legacy = readLegacyPositions();
         if (legacy.length > 0) {
           await fetch("/api/positions/import", {
