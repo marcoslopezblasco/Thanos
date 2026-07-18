@@ -1,0 +1,22 @@
+[Unit]
+Description=Arbitroly backend and trading worker
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+
+[Service]
+Type=simple
+User=arbitroly
+Group=arbitroly
+WorkingDirectory=/opt/arbitroly/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/arbitroly/backend/.venv/bin/python -m uvicorn main:app --host 127.0.0.1 --port 8001
+Restart=always
+RestartSec=10
+StartLimitBurst=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

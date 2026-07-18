@@ -1,0 +1,46 @@
+# Environment
+.env
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+venv/
+.venv/
+
+# Node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Bot data
+bot/*.sqlite
+bot/*.db
+data/*.sqlite
+data/*.sqlite3
+data/*.db
+data/*.bak
+
+# Local deployment tooling/config
+.gcloud-cli/
+.gcloud-config/
+.gcloud-sdk-local/
+.gcloud-ssh/
+
+# Logs
+*.log
+*.pid
