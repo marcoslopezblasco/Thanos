@@ -9,6 +9,7 @@ from store import store, utc_now
 
 TERMINAL_STATUSES = {"settled", "determined", "resolved", "finalized"}
 SETTLED_SETTLEMENT_STATUSES = {"confirmed", "settled", "settled_lost"}
+TERMINAL_BID = 0.985
 
 
 def _float(value: Any, default: float = 0.0) -> float:
@@ -48,10 +49,12 @@ def _market_is_terminal(market: dict[str, Any] | None, fallback_end: str = "") -
         return True
     if str(market.get("result") or "").strip():
         return True
+    if _market_close_elapsed(market, fallback_end) and _terminal_price_action(market):
+        return True
     return False
 
 
-def _poly_winning_action(market: dict[str, Any] | None) -> str:
+def _poly_winning_action(market: dict[str, Any] | None, fallback_end: str = "") -> str:
     market = market or {}
     result = str(market.get("result") or "").strip()
     action = _action_from_outcome(result)
@@ -64,7 +67,40 @@ def _poly_winning_action(market: dict[str, Any] | None) -> str:
             return "YES"
         if result.lower() == lowered[1]:
             return "NO"
+    if _market_close_elapsed(market, fallback_end):
+        return _terminal_price_action(market)
     return ""
+
+
+def _terminal_price_action(market: dict[str, Any] | None) -> str:
+    market = market or {}
+    yes_bid = _float(market.get("yes_bid"))
+    no_bid = _float(market.get("no_bid"))
+    if yes_bid >= TERMINAL_BID and no_bid < TERMINAL_BID:
+        return "YES"
+    if no_bid >= TERMINAL_BID and yes_bid < TERMINAL_BID:
+        return "NO"
+    return ""
+
+
+def _market_close_elapsed(market: dict[str, Any] | None, fallback_end: str = "") -> bool:
+    market = market or {}
+    raw = str(
+        market.get("end_date")
+        or market.get("expiration_time")
+        or market.get("latest_expiration_time")
+        or fallback_end
+        or ""
+    ).strip()
+    if not raw:
+        return False
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed <= datetime.now(timezone.utc)
 
 
 def _kalshi_settlement_value(market: dict[str, Any] | None) -> float | None:
@@ -259,17 +295,24 @@ class SettlementReconciler:
         if not position_redeems:
             position_redeems = list(redeems_by_title.get(self._title_key(pos.get("polyTitle")), []))
 
-        poly_settlement = self._poly_settlement(pos, poly_market, position_redeems, redeem_allocations)
-        if poly_settlement and pos.get("polySettlement") != poly_settlement:
-            pos["polySettlement"] = poly_settlement
+        if not self._has_venue_exposure(pos, "polymarket") and pos.pop("polySettlement", None) is not None:
             changed = True
-            counters["polySettled"] += 1
+        if not self._has_venue_exposure(pos, "kalshi") and pos.pop("kalshiSettlement", None) is not None:
+            changed = True
 
-        kalshi_settlement = self._kalshi_settlement(pos, kalshi_market)
-        if kalshi_settlement and pos.get("kalshiSettlement") != kalshi_settlement:
-            pos["kalshiSettlement"] = kalshi_settlement
-            changed = True
-            counters["kalshiSettled"] += 1
+        if self._has_venue_exposure(pos, "polymarket"):
+            poly_settlement = self._poly_settlement(pos, poly_market, position_redeems, redeem_allocations)
+            if poly_settlement and pos.get("polySettlement") != poly_settlement:
+                pos["polySettlement"] = poly_settlement
+                changed = True
+                counters["polySettled"] += 1
+
+        if self._has_venue_exposure(pos, "kalshi"):
+            kalshi_settlement = self._kalshi_settlement(pos, kalshi_market)
+            if kalshi_settlement and pos.get("kalshiSettlement") != kalshi_settlement:
+                pos["kalshiSettlement"] = kalshi_settlement
+                changed = True
+                counters["kalshiSettled"] += 1
 
         if self._mark_terminal_one_sided(pos, poly_market, kalshi_market):
             changed = True
@@ -281,6 +324,12 @@ class SettlementReconciler:
         if changed:
             store.upsert_position(pos)
         return changed, False, counters
+
+    @staticmethod
+    def _has_venue_exposure(position: dict[str, Any], venue: str) -> bool:
+        if position.get("recoveryState") in {"one_sided", "recovery_stopped", "terminal_one_sided"}:
+            return str(position.get("filledVenue") or "") == venue
+        return True
 
     def _poly_settlement(
         self,
@@ -295,8 +344,9 @@ class SettlementReconciler:
         if contracts <= 0:
             return None
         action = str(position.get("polyAction") or "").upper()
-        terminal = _market_is_terminal(market, str(position.get("polyEndDate") or ""))
-        winning_action = _poly_winning_action(market)
+        fallback_end = str(position.get("polyEndDate") or "")
+        terminal = _market_is_terminal(market, fallback_end)
+        winning_action = _poly_winning_action(market, fallback_end)
 
         matching_redeem = self._matching_redeem(redemptions, action)
         if matching_redeem:
@@ -344,7 +394,7 @@ class SettlementReconciler:
                 "currency": "pUSD",
                 "settledAt": utc_now(),
                 "conditionId": position.get("polyConditionId"),
-                "source": "polymarket_market_result",
+                "source": "polymarket_market_result" if str((market or {}).get("result") or "").strip() else "polymarket_terminal_price_after_close",
                 "winningAction": winning_action,
             }
         return None
@@ -429,7 +479,8 @@ class SettlementReconciler:
 
         if position.get("recoveryState") in {"one_sided", "recovery_stopped", "terminal_one_sided"}:
             filled = str(position.get("filledVenue") or "")
-            settlement = position.get(f"{filled}Settlement")
+            settlement_field = "polySettlement" if filled == "polymarket" else f"{filled}Settlement"
+            settlement = position.get(settlement_field)
             if _settlement_status(settlement) not in SETTLED_SETTLEMENT_STATUSES:
                 return False
             payout = _float(settlement.get("amount") if isinstance(settlement, dict) else 0)

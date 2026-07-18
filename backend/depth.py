@@ -285,6 +285,9 @@ def analyse_depth_from_books(
 
         eff_a = _effective_ask(leg_a_orders, max_shares)
         eff_b = _effective_ask(leg_b_orders, max_shares)
+        leg_a_available = sum(s for _, s in leg_a_orders)
+        leg_b_available = sum(s for _, s in leg_b_orders)
+        available_cap = min(leg_a_available, leg_b_available)
         ideal_bet = max_shares * cost_fn(eff_a, eff_b)
         eff_edge = 1 - eff_a - eff_b
         eff_net_edge = edge_fn(eff_a, eff_b)
@@ -305,7 +308,10 @@ def analyse_depth_from_books(
             "slippage": round(initial_edge - eff_edge, 4),
             "leg_a": leg_a_name,
             "leg_b": leg_b_name,
-            "capped_by": "leg_slippage" if max_shares < sum(s for _, s in leg_a_orders) else "depth",
+            "leg_a_available": round(leg_a_available, 2),
+            "leg_b_available": round(leg_b_available, 2),
+            "thin_leg": leg_a_name if leg_a_available <= leg_b_available else leg_b_name,
+            "capped_by": "leg_slippage" if max_shares < available_cap else "depth",
         }
 
     best_dir = max(results, key=lambda d: results[d].get("ideal_bet", 0))

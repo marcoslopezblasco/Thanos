@@ -27,6 +27,10 @@ _KALSHI_CLIENT: httpx.Client | None = None
 DEFAULT_OPEN_MAX_LEG_SLIPPAGE = Decimal("0.01")
 DEFAULT_OPEN_LIQUIDITY_BUFFER = Decimal("0.85")
 POLY_MIN_MARKET_BUY_DOLLARS = Decimal("1")
+POLY_GEOBLOCK_URL = os.getenv("POLYMARKET_GEOBLOCK_URL", "https://polymarket.com/api/geoblock")
+POLY_GEOBLOCK_CACHE_SECONDS = float(os.getenv("POLYMARKET_GEOBLOCK_CACHE_SECONDS", "300") or 300)
+_POLY_GEOBLOCK_LOCK = threading.RLock()
+_POLY_GEOBLOCK_CACHE: dict[str, Any] = {"checked_at": 0.0, "status": None}
 
 
 class RecoverableExecutionMiss(RuntimeError):
@@ -59,6 +63,10 @@ class PreTradePriceMoveError(PreTradeOpenMiss):
         self.action = action
         self.current_price = current_price
         self.limit_price = limit_price
+
+
+class PolymarketTradingRestricted(RuntimeError):
+    """Polymarket rejected or would reject new orders from this execution region."""
 
 
 class OneSidedOpenError(RuntimeError):
@@ -419,7 +427,17 @@ def _execute_open_trade_sync(req: OpenTradeRequest, poly_market: dict, kalshi_ma
     if max_poly_spend < poly_spend:
         raise ValueError(f"Polymarket spend cap {max_poly_spend} is below required spend {poly_spend}")
 
-    first_venue = _resolve_first_venue(req.first_venue, poly_market, kalshi_market)
+    geo_started = time.perf_counter()
+    try:
+        _ensure_polymarket_open_allowed()
+    except Exception as exc:
+        timing["polyGeoblockCheckMs"] = _elapsed_ms(geo_started)
+        timing["syncTotalMs"] = _elapsed_ms(sync_started)
+        _attach_timing(exc, timing)
+        raise
+    timing["polyGeoblockCheckMs"] = _elapsed_ms(geo_started)
+
+    first_venue = _resolve_open_first_venue(req.first_venue, poly_market, kalshi_market)
     timing["firstVenue"] = first_venue
     timing["preSubmitValidationMs"] = _elapsed_ms(validation_started)
 
@@ -662,6 +680,7 @@ def _execute_counterpart_fill_sync(req: CounterpartFillRequest, poly_market: dic
         raise ValueError("Counterpart size rounds below 1 whole contract")
 
     if req.missing_venue == "polymarket":
+        _ensure_polymarket_open_allowed()
         poly_ask = _side_ask(poly_market, req.poly_action)
         if poly_ask <= 0:
             raise ValueError(f"Polymarket {req.poly_action} ask is unavailable")
@@ -757,6 +776,12 @@ def _resolve_first_venue(first_venue: str, poly_market: dict, kalshi_market: dic
     return "polymarket" if poly_liq <= kalshi_liq else "kalshi"
 
 
+def _resolve_open_first_venue(first_venue: str, poly_market: dict, kalshi_market: dict) -> str:
+    if first_venue in ("polymarket", "kalshi"):
+        return first_venue
+    return _resolve_first_venue(first_venue, poly_market, kalshi_market)
+
+
 def _side_ask(market: dict, action: str) -> Decimal:
     key = "yes_ask" if action == "YES" else "no_ask"
     return Decimal(str(market.get(key) or "0"))
@@ -814,6 +839,11 @@ async def _guard_open_trade_liquidity(
             req.poly_fee > 0 or req.kalshi_fee > 0 or poly_fee_source_value != "fallback"
         ),
     }
+    preferred_first_venue = _preferred_first_venue_from_depth(direction_depth)
+    if preferred_first_venue:
+        guard["preferredFirstVenue"] = preferred_first_venue
+        if req.first_venue == "auto":
+            req = req.model_copy(update={"first_venue": preferred_first_venue})
 
     if poly_ask > 0 and requested_contracts < min_poly_contracts:
         guard["reason"] = "below_polymarket_minimum"
@@ -842,7 +872,30 @@ async def _guard_open_trade_liquidity(
         )
 
     guard["adjustedContracts"] = str(adjusted_contracts)
-    return req.copy(update={"contracts": adjusted_contracts}), guard
+    return req.model_copy(update={"contracts": adjusted_contracts}), guard
+
+
+def _preferred_first_venue_from_depth(direction_depth: dict[str, Any]) -> str | None:
+    thin_leg = str(direction_depth.get("thin_leg") or "")
+    if thin_leg.startswith("poly_"):
+        return "polymarket"
+    if thin_leg.startswith("kalshi_"):
+        return "kalshi"
+    leg_a = str(direction_depth.get("leg_a") or "")
+    leg_b = str(direction_depth.get("leg_b") or "")
+    try:
+        leg_a_available = Decimal(str(direction_depth.get("leg_a_available") or "0"))
+        leg_b_available = Decimal(str(direction_depth.get("leg_b_available") or "0"))
+    except Exception:
+        return None
+    if leg_a_available <= 0 or leg_b_available <= 0:
+        return None
+    thin = leg_a if leg_a_available <= leg_b_available else leg_b
+    if thin.startswith("poly_"):
+        return "polymarket"
+    if thin.startswith("kalshi_"):
+        return "kalshi"
+    return None
 
 
 def _direction_from_actions(poly_action: str, kalshi_action: str) -> tuple[str, str] | None:
@@ -1002,6 +1055,73 @@ def _poly_token_id(market_id: str, action: str) -> str:
     return yes_token if action == "YES" else no_token
 
 
+def _polymarket_geoblock_status() -> dict[str, Any]:
+    now = time.time()
+    with _POLY_GEOBLOCK_LOCK:
+        cached = _POLY_GEOBLOCK_CACHE.get("status")
+        checked_at = float(_POLY_GEOBLOCK_CACHE.get("checked_at") or 0)
+        if isinstance(cached, dict) and now - checked_at <= POLY_GEOBLOCK_CACHE_SECONDS:
+            return dict(cached)
+
+    try:
+        resp = httpx.get(POLY_GEOBLOCK_URL, timeout=5)
+        resp.raise_for_status()
+        data = resp.json()
+        status = {
+            "blocked": bool(data.get("blocked")),
+            "country": str(data.get("country") or ""),
+            "region": str(data.get("region") or ""),
+            "ip": str(data.get("ip") or ""),
+        }
+    except Exception as exc:
+        status = {
+            "blocked": True,
+            "error": f"{exc.__class__.__name__}: {str(exc)[:160]}",
+        }
+
+    with _POLY_GEOBLOCK_LOCK:
+        _POLY_GEOBLOCK_CACHE["checked_at"] = now
+        _POLY_GEOBLOCK_CACHE["status"] = dict(status)
+    return status
+
+
+def _ensure_polymarket_open_allowed() -> None:
+    status = _polymarket_geoblock_status()
+    if not status.get("blocked"):
+        return
+
+    error = str(status.get("error") or "")
+    if error:
+        raise PolymarketTradingRestricted(
+            "Could not verify Polymarket geographic eligibility before live open; "
+            f"blocking new Polymarket orders. Geoblock check failed: {error}"
+        )
+
+    location = "/".join(part for part in (str(status.get("country") or ""), str(status.get("region") or "")) if part)
+    if not location:
+        location = "this server region"
+    raise PolymarketTradingRestricted(
+        "Polymarket live opens are blocked from "
+        f"{location}. New paired opens are disabled before submitting either venue. "
+        "See https://docs.polymarket.com/api-reference/geoblock"
+    )
+
+
+def polymarket_open_blocker() -> dict[str, Any] | None:
+    try:
+        _ensure_polymarket_open_allowed()
+        return None
+    except PolymarketTradingRestricted as exc:
+        status = _polymarket_geoblock_status()
+        return {
+            "reason": "polymarket_geoblock",
+            "message": str(exc),
+            "country": str(status.get("country") or ""),
+            "region": str(status.get("region") or ""),
+            "error": str(status.get("error") or ""),
+        }
+
+
 def _execute_concurrent_open(
     req: OpenTradeRequest,
     contracts: Decimal,
@@ -1146,6 +1266,7 @@ def _place_poly_buy(
     max_price: Decimal,
     max_spend: Decimal,
 ) -> dict:
+    _ensure_polymarket_open_allowed()
     token_id = _poly_token_id(market_id, action)
     limit_cost = _money(contracts * max_price)
     if limit_cost > max_spend:

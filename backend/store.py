@@ -67,7 +67,7 @@ DEFAULT_BOT_SETTINGS: dict[str, Any] = {
     "settlement_reconciliation_enabled": _env_bool("SETTLEMENT_RECONCILIATION_ENABLED", True),
     "settlement_reconciliation_interval_seconds": _env_int("SETTLEMENT_RECONCILIATION_INTERVAL_SECONDS", 300),
     "require_execution_smoke_test": _env_bool("REQUIRE_EXECUTION_SMOKE_TEST", True),
-    "block_live_trading_on_one_sided": _env_bool("BLOCK_LIVE_TRADING_ON_ONE_SIDED", True),
+    "block_live_trading_on_one_sided": _env_bool("BLOCK_LIVE_TRADING_ON_ONE_SIDED", False),
     "telegram_enabled": False,
     "telegram_bot_token": "",
     "telegram_chat_id": "",

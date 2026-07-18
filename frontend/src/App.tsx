@@ -39,7 +39,7 @@ export default function App() {
   });
   const [selectedMarket, setSelectedMarket] = useState<Market | null>(null);
   const { add, remove, isInterested } = useInterestedMarkets();
-  const { pairs, addPair, removePair, removePairs } = useWhitelistedPairs();
+  const { pairs, addPair, removePair, removePairs, refresh: refreshWhitelist } = useWhitelistedPairs();
   const { positions, addPosition, removePosition } = usePositions();
   const [selectedPoly, setSelectedPoly] = useState<Market | null>(null);
   const [selectedKalshi, setSelectedKalshi] = useState<Market | null>(null);
@@ -246,6 +246,7 @@ export default function App() {
               onRemovePair={removePair}
               onRemovePairs={removePairs}
               onRefreshPairs={refreshPairs}
+              onRefreshWhitelist={refreshWhitelist}
               pairsRefreshing={pairsRefreshing}
               pairsStreamConnected={pairsStreamConnected}
               onRecordPosition={addPosition}

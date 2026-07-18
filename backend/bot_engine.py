@@ -35,6 +35,7 @@ from trading import (
     execute_counterpart_fill,
     execute_open_trade,
     min_poly_market_buy_contracts,
+    polymarket_open_blocker,
 )
 
 
@@ -353,7 +354,7 @@ class BotController:
                 summary,
                 "execution_health",
                 "execution_health_block",
-                "New live opens are blocked by execution health gate",
+                self._execution_health_block_message(health),
                 health,
             )
             return
@@ -767,8 +768,13 @@ class BotController:
                 f"{len(one_sided)} one-sided live position(s) require recovery, settlement, or manual intervention"
             )
             warnings.append(one_sided_message)
-            if settings.get("block_live_trading_on_one_sided", True):
+            if settings.get("block_live_trading_on_one_sided", False):
                 open_blockers.append(one_sided_message)
+
+        poly_blocker = polymarket_open_blocker()
+        if poly_blocker:
+            warnings.append(poly_blocker["message"])
+            open_blockers.append(poly_blocker["message"])
 
         critical = self._latest_critical_execution_failure()
         smoke = store.get_state("live_execution_smoke", {}) or {}
@@ -794,6 +800,13 @@ class BotController:
             "smokeTest": smoke,
         }
 
+    @staticmethod
+    def _execution_health_block_message(health: dict[str, Any]) -> str:
+        blockers = health.get("blockers") or health.get("openBlockers") or health.get("modeBlockers") or []
+        if blockers:
+            return "New live opens blocked: " + "; ".join(str(blocker) for blocker in blockers if blocker)
+        return "New live opens are blocked by execution health gate"
+
     def _latest_critical_execution_failure(self) -> dict[str, Any] | None:
         critical_events = {
             "trade_open_failed",
@@ -804,6 +817,10 @@ class BotController:
         }
         critical_markers = (
             "invalid order version",
+            "trading restricted",
+            "geoblock",
+            "geographic eligibility",
+            "polymarket live opens are blocked",
             "after polymarket fill",
             "after kalshi fill",
             "unwind",
@@ -1144,7 +1161,7 @@ class BotController:
                         poly_fee=Decimal(str(settings.get("poly_fee") or 0)),
                         kalshi_fee=Decimal(str(settings.get("kalshi_fee") or 0)),
                         min_net_edge=Decimal(str(settings.get("min_net_edge") or 0)),
-                        skip_liquidity_guard=True,
+                        skip_liquidity_guard=False,
                         allow_edge_aware_caps=True,
                     )
                 )

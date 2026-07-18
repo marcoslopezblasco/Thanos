@@ -107,6 +107,7 @@ interface WhitelistedPanelProps {
   onRemovePair: (pairId: string) => void;
   onRemovePairs?: (pairIds: string[]) => Promise<void> | void;
   onRefreshPairs: () => void;
+  onRefreshWhitelist?: () => Promise<void> | void;
   pairsRefreshing?: boolean;
   pairsStreamConnected?: boolean;
   onRecordPosition?: (pos: Omit<ArbitragePosition, "id" | "addedAt" | "status">) => void;
@@ -122,6 +123,7 @@ export function WhitelistedPanel({
   onRemovePair,
   onRemovePairs,
   onRefreshPairs,
+  onRefreshWhitelist,
   pairsRefreshing = false,
   pairsStreamConnected = false,
   onRecordPosition,
@@ -192,24 +194,29 @@ export function WhitelistedPanel({
     });
   }, [pairs, sortField, sortDir, allMarkets, liveById, fees]);
 
-  const oldPairIds = useMemo(() => {
+  const cleanupPairIds = useMemo(() => {
     return pairs
       .filter((pair) => {
         const poly = marketById(pair.polyId, "polymarket");
         const kalshi = marketById(pair.kalshiId, "kalshi");
-        return isOldPair(poly, kalshi);
+        return isCleanupEligiblePair(poly, kalshi);
       })
       .map((pair) => pair.id);
   }, [pairs, allMarkets, liveById]);
 
   async function handleRemoveOldPairs() {
-    if (!oldPairIds.length || !onRemovePairs) return;
+    if (!cleanupPairIds.length || !onRemovePairs) return;
     setRemovingOldPairs(true);
     try {
-      await onRemovePairs(oldPairIds);
+      await onRemovePairs(cleanupPairIds);
     } finally {
       setRemovingOldPairs(false);
     }
+  }
+
+  async function handleRefreshPairs() {
+    await Promise.resolve(onRefreshWhitelist?.());
+    await Promise.resolve(onRefreshPairs());
   }
 
   async function handleScanDepth(pair: WhitelistedPair) {
@@ -283,9 +290,9 @@ export function WhitelistedPanel({
             </span>
           )}
           <button
-            onClick={onRefreshPairs}
+            onClick={handleRefreshPairs}
             disabled={pairsRefreshing || pairs.length === 0}
-            title="Refresh whitelisted pairs prices"
+            title="Refresh whitelisted pairs and live prices"
             className={`px-3 py-1.5 rounded text-sm font-semibold transition-colors flex items-center gap-1.5 ${
               pairsRefreshing || pairs.length === 0
                 ? "bg-gray-700 text-gray-500 cursor-not-allowed"
@@ -299,19 +306,19 @@ export function WhitelistedPanel({
           </button>
           <button
             onClick={handleRemoveOldPairs}
-            disabled={!onRemovePairs || removingOldPairs || oldPairIds.length === 0}
+            disabled={!onRemovePairs || removingOldPairs || cleanupPairIds.length === 0}
             title={
-              oldPairIds.length > 0
-                ? `Remove ${oldPairIds.length} whitelisted pair${oldPairIds.length !== 1 ? "s" : ""} that are settling or past close`
-                : "No settling or expired whitelisted pairs detected"
+              cleanupPairIds.length > 0
+                ? `Remove ${cleanupPairIds.length} whitelisted pair${cleanupPairIds.length !== 1 ? "s" : ""} where both legs are closed or terminal`
+                : "No fully closed whitelisted pairs detected"
             }
             className={`px-3 py-1.5 rounded text-sm font-semibold transition-colors whitespace-nowrap ${
-              onRemovePairs && oldPairIds.length > 0 && !removingOldPairs
+              onRemovePairs && cleanupPairIds.length > 0 && !removingOldPairs
                 ? "bg-red-950/70 text-red-200 border border-red-800 hover:bg-red-900"
                 : "bg-gray-800 text-gray-600 cursor-not-allowed border border-gray-800"
             }`}
           >
-            {removingOldPairs ? "REMOVING..." : "REMOVE ALL OLD PAIRS"}
+            {removingOldPairs ? "REMOVING..." : "REMOVE CLOSED PAIRS"}
           </button>
           <button
             onClick={onWhitelist}
@@ -1267,11 +1274,16 @@ function isOldPair(poly?: Market, kalshi?: Market): boolean {
     return true;
   }
 
-  if (isPastClosedMarket(poly) || isPastClosedMarket(kalshi)) {
-    return true;
-  }
+  return bothMarketsClosed(poly, kalshi);
+}
 
-  return false;
+function isCleanupEligiblePair(poly?: Market, kalshi?: Market): boolean {
+  return bothMarketsClosed(poly, kalshi);
+}
+
+function bothMarketsClosed(poly?: Market, kalshi?: Market): boolean {
+  if (!poly || !kalshi) return false;
+  return isPastClosedMarket(poly) && isPastClosedMarket(kalshi);
 }
 
 function isPastClosedMarket(market?: Market): boolean {

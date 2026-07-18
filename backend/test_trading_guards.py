@@ -12,6 +12,7 @@ from trading import (
     LiquidityMiss,
     OpenTradeRequest,
     PreTradePriceMoveError,
+    PolymarketTradingRestricted,
     _apply_edge_aware_open_caps,
     _can_retry_open_after_liquidity_rejection,
     _execute_open_trade_sync,
@@ -138,8 +139,121 @@ def test_bot_treats_pre_submit_price_move_as_recoverable():
     assert not BotController._is_recoverable_open_miss(RuntimeError("Kalshi leg failed after Polymarket fill"))
 
 
+def test_execution_health_blocks_new_opens_when_polymarket_geoblocked(monkeypatch):
+    class FakeStore:
+        def list_positions(self, status=None):
+            return []
+
+        def get_state(self, key, default=None):
+            if key == "live_execution_smoke":
+                return {"passedAt": "2026-07-10T00:00:00+00:00"}
+            return default
+
+        def list_logs(self, limit=300):
+            return []
+
+    monkeypatch.setattr(bot_engine, "store", FakeStore())
+    monkeypatch.setattr(
+        bot_engine,
+        "polymarket_open_blocker",
+        lambda: {"reason": "polymarket_geoblock", "message": "Polymarket live opens are blocked from US/IA"},
+    )
+
+    health = BotController()._execution_health(
+        {"require_execution_smoke_test": True, "block_live_trading_on_one_sided": True}
+    )
+
+    assert health["canEnterLiveMode"] is True
+    assert health["canOpenLiveTrades"] is False
+    assert health["openBlockers"] == ["Polymarket live opens are blocked from US/IA"]
+
+
+def test_execution_health_warns_but_allows_opens_for_one_sided_by_default(monkeypatch):
+    class FakeStore:
+        def list_positions(self, status=None):
+            return [
+                {
+                    "id": "one-sided",
+                    "status": "open",
+                    "executionMode": "live",
+                    "recoveryState": "terminal_one_sided",
+                }
+            ]
+
+        def get_state(self, key, default=None):
+            if key == "live_execution_smoke":
+                return {"passedAt": "2026-07-10T00:00:00+00:00"}
+            return default
+
+        def list_logs(self, limit=300):
+            return []
+
+    monkeypatch.setattr(bot_engine, "store", FakeStore())
+    monkeypatch.setattr(bot_engine, "polymarket_open_blocker", lambda: None)
+
+    health = BotController()._execution_health({"require_execution_smoke_test": True})
+
+    assert health["canEnterLiveMode"] is True
+    assert health["canOpenLiveTrades"] is True
+    assert health["openBlockers"] == []
+    assert health["warnings"] == [
+        "1 one-sided live position(s) require recovery, settlement, or manual intervention"
+    ]
+
+
+def test_execution_health_can_still_block_on_one_sided_when_enabled(monkeypatch):
+    class FakeStore:
+        def list_positions(self, status=None):
+            return [
+                {
+                    "id": "one-sided",
+                    "status": "open",
+                    "executionMode": "live",
+                    "recoveryState": "terminal_one_sided",
+                }
+            ]
+
+        def get_state(self, key, default=None):
+            if key == "live_execution_smoke":
+                return {"passedAt": "2026-07-10T00:00:00+00:00"}
+            return default
+
+        def list_logs(self, limit=300):
+            return []
+
+    monkeypatch.setattr(bot_engine, "store", FakeStore())
+    monkeypatch.setattr(bot_engine, "polymarket_open_blocker", lambda: None)
+
+    health = BotController()._execution_health(
+        {"require_execution_smoke_test": True, "block_live_trading_on_one_sided": True}
+    )
+
+    assert health["canOpenLiveTrades"] is False
+    assert health["openBlockers"] == [
+        "1 one-sided live position(s) require recovery, settlement, or manual intervention"
+    ]
+
+
+def test_execution_health_rejection_message_names_blocker():
+    message = BotController._execution_health_block_message(
+        {
+            "blockers": [
+                "1 one-sided live position(s) require recovery, settlement, or manual intervention",
+                "Polymarket live opens are blocked from US/IA",
+            ]
+        }
+    )
+
+    assert message == (
+        "New live opens blocked: "
+        "1 one-sided live position(s) require recovery, settlement, or manual intervention; "
+        "Polymarket live opens are blocked from US/IA"
+    )
+
+
 def test_sync_open_records_leg_timing(monkeypatch):
     monkeypatch.setattr(trading, "_remember_poly_market_tokens", lambda market: None)
+    monkeypatch.setattr(trading, "_ensure_polymarket_open_allowed", lambda: None)
     monkeypatch.setattr(trading, "_place_poly_buy", lambda *args: {"ok": True, "venue": "poly"})
     monkeypatch.setattr(trading, "_place_kalshi_buy", lambda *args: {"ok": True, "venue": "kalshi"})
     req = _open_req(first_venue="polymarket", allow_edge_aware_caps=False)
@@ -156,6 +270,77 @@ def test_sync_open_records_leg_timing(monkeypatch):
     assert timing["polyOrderMs"] >= 0
     assert timing["kalshiOrderMs"] >= 0
     assert timing["syncTotalMs"] >= timing["preSubmitValidationMs"]
+
+
+def test_open_geoblock_preflight_blocks_before_kalshi_first(monkeypatch):
+    calls = []
+
+    def blocked():
+        calls.append("geoblock")
+        raise PolymarketTradingRestricted("Polymarket live opens are blocked from US")
+
+    monkeypatch.setattr(trading, "_remember_poly_market_tokens", lambda market: None)
+    monkeypatch.setattr(trading, "_ensure_polymarket_open_allowed", blocked)
+    monkeypatch.setattr(trading, "_place_kalshi_buy", lambda *args: calls.append("kalshi") or {"ok": True})
+    req = _open_req(first_venue="kalshi", allow_edge_aware_caps=False)
+
+    with pytest.raises(PolymarketTradingRestricted, match="blocked"):
+        _execute_open_trade_sync(
+            req,
+            {"yes_ask": 0.30, "liquidity": 100},
+            {"no_ask": 0.60, "liquidity": 200},
+        )
+
+    assert calls == ["geoblock"]
+
+
+def test_auto_open_sends_thinner_kalshi_leg_first(monkeypatch):
+    calls = []
+
+    monkeypatch.setattr(trading, "_remember_poly_market_tokens", lambda market: None)
+    monkeypatch.setattr(trading, "_ensure_polymarket_open_allowed", lambda: None)
+    monkeypatch.setattr(trading, "_place_poly_buy", lambda *args: calls.append("poly") or {"ok": True, "venue": "poly"})
+    monkeypatch.setattr(trading, "_place_kalshi_buy", lambda *args: calls.append("kalshi") or {"ok": True, "venue": "kalshi"})
+    req = _open_req(first_venue="auto", allow_edge_aware_caps=False)
+
+    result = _execute_open_trade_sync(
+        req,
+        {"yes_ask": 0.30, "liquidity": 10_000},
+        {"no_ask": 0.60, "liquidity": 1},
+    )
+
+    assert result["first_venue"] == "kalshi"
+    assert calls == ["kalshi", "poly"]
+
+
+def test_liquidity_guard_sets_auto_open_first_venue_from_thin_depth(monkeypatch):
+    async def fake_depth(*args, **kwargs):
+        return {
+            "source": "websocket-cache",
+            "poly_fee_source": "fallback",
+            "A": {
+                "max_shares": 20,
+                "leg_a": "poly_yes",
+                "leg_b": "kalshi_no",
+                "leg_a_available": 100,
+                "leg_b_available": 12,
+                "thin_leg": "kalshi_no",
+            },
+        }
+
+    monkeypatch.setattr(trading.market_stream, "analyse_depth", fake_depth)
+    req = _open_req(first_venue="auto", allow_edge_aware_caps=False)
+
+    guarded, guard = asyncio.run(
+        trading._guard_open_trade_liquidity(
+            req,
+            {"yes_ask": 0.30},
+            {"no_ask": 0.60},
+        )
+    )
+
+    assert guarded.first_venue == "kalshi"
+    assert guard["preferredFirstVenue"] == "kalshi"
 
 
 def test_open_latency_summary_sums_chunk_timings():
