@@ -59,7 +59,6 @@ class BotSettingsUpdate(BaseModel):
     mode: BotMode | None = None
     scan_interval_seconds: float | None = Field(default=None, ge=1, le=3600)
     event_driven: bool | None = None
-    event_debounce_ms: int | None = Field(default=None, ge=0, le=5000)
     open_enabled: bool | None = None
     close_enabled: bool | None = None
     min_net_edge: float | None = Field(default=None, ge=0, le=1)
@@ -243,13 +242,9 @@ class BotController:
                 change = await market_stream.wait_for_change_after(sequence, timeout=interval)
                 sequence = int(change.get("sequence") or sequence)
                 if change.get("changed"):
-                    debounce = max(0.0, float(settings.get("event_debounce_ms") or 0) / 1000.0)
-                    if debounce > 0:
-                        await asyncio.sleep(debounce)
-                        extra = await market_stream.wait_for_change_after(sequence, timeout=0)
-                        if extra.get("changed"):
-                            change = self._merge_market_changes(change, extra)
-                            sequence = int(change.get("sequence") or sequence)
+                    # Execution candidates take the first fresh market update immediately.
+                    # Changes arriving while the targeted scan is running remain in the
+                    # stream sequence and cause the next iteration to run without waiting.
                     trigger = "market_update"
                     market_change = change
                 else:

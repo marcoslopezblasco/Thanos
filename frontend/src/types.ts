@@ -167,7 +167,6 @@ export interface BotSettings {
   mode: BotMode;
   scan_interval_seconds: number;
   event_driven: boolean;
-  event_debounce_ms: number;
   open_enabled: boolean;
   close_enabled: boolean;
   min_net_edge: number;

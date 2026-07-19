@@ -35,7 +35,6 @@ DEFAULT_BOT_SETTINGS: dict[str, Any] = {
     "mode": "off",
     "scan_interval_seconds": 5,
     "event_driven": True,
-    "event_debounce_ms": 250,
     "open_enabled": True,
     "close_enabled": True,
     "min_net_edge": 0.05,

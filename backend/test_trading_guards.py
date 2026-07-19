@@ -90,6 +90,47 @@ def test_unresolved_poly_order_stays_pending_and_is_not_a_liquidity_miss(monkeyp
     assert states[-1] == "pending"
 
 
+def test_background_inventory_verification_preserves_matched_state(monkeypatch):
+    updates = []
+
+    class FakeStore:
+        def update_execution_order(self, intent_id, **values):
+            updates.append((intent_id, values))
+
+    monkeypatch.setattr(trading, "store", FakeStore())
+    monkeypatch.setattr(
+        trading,
+        "_poly_token_balance_with_client",
+        lambda _client, _token_id: Decimal("6"),
+    )
+
+    trading._verify_poly_buy_inventory(object(), "token-1", Decimal("6"), "intent-1")
+
+    assert updates[-1][1]["state"] == "matched"
+    assert updates[-1][1]["details"]["inventoryVerified"] is True
+
+
+def test_background_inventory_mismatch_fails_closed_without_delaying_order(monkeypatch):
+    updates = []
+
+    class FakeStore:
+        def update_execution_order(self, intent_id, **values):
+            updates.append((intent_id, values))
+
+    monkeypatch.setattr(trading, "store", FakeStore())
+    monkeypatch.setattr(
+        trading,
+        "_poly_token_balance_with_client",
+        lambda _client, _token_id: Decimal("0"),
+    )
+    monkeypatch.setattr(trading.time, "sleep", lambda _seconds: None)
+
+    trading._verify_poly_buy_inventory(object(), "token-1", Decimal("6"), "intent-1")
+
+    assert updates[-1][1]["state"] == "matched_inventory_pending"
+    assert updates[-1][1]["details"]["inventoryVerified"] is False
+
+
 def test_execution_health_blocks_on_unresolved_polymarket_order(monkeypatch):
     class FakeStore:
         def list_positions(self, status=None):

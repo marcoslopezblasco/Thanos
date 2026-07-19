@@ -19,13 +19,14 @@ from arb_math import poly_fee_per_contract, poly_fee_source
 from market_stream import market_stream
 from store import store
 
-EXECUTION_VERSION = "poly-durable-order-state-v1"
+EXECUTION_VERSION = "low-latency-ack-v2"
 ExecutionStrategy = Literal["sequential", "concurrent_fok"]
 _POLY_TOKEN_CACHE: dict[tuple[str, str], str] = {}
 _POLY_CLIENT_LOCK = threading.RLock()
 _POLY_CLIENT_CACHE: dict[str, Any] = {"key": None, "client": None}
 _KALSHI_CLIENT_LOCK = threading.RLock()
 _KALSHI_CLIENT: httpx.Client | None = None
+_POLY_VERIFY_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="poly-inventory-verify")
 DEFAULT_OPEN_MAX_LEG_SLIPPAGE = Decimal("0.01")
 DEFAULT_OPEN_LIQUIDITY_BUFFER = Decimal("0.85")
 POLY_MIN_MARKET_BUY_DOLLARS = Decimal("1")
@@ -1377,7 +1378,6 @@ def _place_poly_buy(
         "requestedSize": str(contracts), "limitPrice": str(max_price), "state": "created",
     })
     with _POLY_CLIENT_LOCK:
-        balance_before = _poly_token_balance_with_client(client, token_id)
         signed = client.create_limit_order(
             token_id=token_id,
             price=str(_price(max_price)),
@@ -1385,7 +1385,7 @@ def _place_poly_buy(
             side="BUY",
         )
         signed = replace(signed, order_type="FOK")
-        store.update_execution_order(intent_id, state="submitting", details={"balanceBefore": str(balance_before)})
+        store.update_execution_order(intent_id, state="submitting")
         try:
             result = client.post_order(signed)
         except Exception as exc:
@@ -1395,14 +1395,62 @@ def _place_poly_buy(
             raise
         response = _poly_sdk_order_response(result, filled_shares=contracts, price=max_price, action="buy")
         response = _resolve_poly_order(client, response, intent_id, market_id, contracts)
-        balance_after = _poly_token_balance_with_client(client, token_id)
-    filled_delta = max(contracts, balance_after - balance_before)
-    response["verified_balance_before"] = str(balance_before)
-    response["verified_balance_after"] = str(balance_after)
+    # A conclusive matched order acknowledgement is the authoritative fill
+    # boundary. Conditional-token inventory is eventually consistent and must
+    # not add two balance round trips to every successful open.
     response["verified_filled_shares"] = str(contracts)
-    response["inventory_index_lag"] = balance_after - balance_before < contracts
+    response["verified_from"] = response.get("resolved_from") or "order_response"
     response["intent_id"] = intent_id
+    _POLY_VERIFY_EXECUTOR.submit(
+        _verify_poly_buy_inventory,
+        client,
+        token_id,
+        contracts,
+        intent_id,
+    )
     return response
+
+
+def _verify_poly_buy_inventory(
+    client: Any,
+    token_id: str,
+    expected_shares: Decimal,
+    intent_id: str,
+) -> None:
+    """Verify eventual token inventory without delaying a conclusive fill."""
+    latest = Decimal("0")
+    last_error = ""
+    for attempt in range(20):
+        try:
+            with _POLY_CLIENT_LOCK:
+                latest = _poly_token_balance_with_client(client, token_id)
+            if latest >= expected_shares:
+                store.update_execution_order(
+                    intent_id,
+                    state="matched",
+                    details={
+                        "inventoryVerified": True,
+                        "inventoryBalance": str(latest),
+                        "inventoryVerificationAttempts": attempt + 1,
+                    },
+                )
+                return
+        except Exception as exc:
+            last_error = str(exc)
+        if attempt < 19:
+            time.sleep(0.1)
+    # The order acknowledgement remains recorded, but a persistent inventory
+    # mismatch becomes non-terminal so health gates and token locks fail closed.
+    store.update_execution_order(
+        intent_id,
+        state="matched_inventory_pending",
+        details={
+            "inventoryVerified": False,
+            "inventoryBalance": str(latest),
+            "inventoryVerificationAttempts": 20,
+            "inventoryVerificationError": last_error,
+        },
+    )
 
 
 def _poly_token_balance(market_id: str, action: str) -> Decimal:

@@ -214,7 +214,6 @@ export function BotPanel() {
             <SettingsGroup title="Risk">
               <NumberField label="Scan seconds" value={draft.scan_interval_seconds} step={1} onChange={(v) => update("scan_interval_seconds", v)} />
               <Toggle label="Event driven" checked={draft.event_driven} onChange={(v) => update("event_driven", v)} />
-              <NumberField label="Debounce ms" value={draft.event_debounce_ms} step={50} onChange={(v) => update("event_debounce_ms", Math.floor(v))} />
               <NumberField label="Data max age ms" value={draft.market_data_max_age_ms} step={100} onChange={(v) => update("market_data_max_age_ms", Math.floor(v))} />
               <NumberField
                 label="Max book skew ms"

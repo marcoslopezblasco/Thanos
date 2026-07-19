@@ -44,7 +44,7 @@ const DEFAULT_FEES: FeeConfig = { polyFee: 0.02, kalshiFee: 0.07 };
 const FEE_STORAGE_KEY = "arbitroly:fees";
 const LEGACY_FEE_STORAGE_KEY = "thanos:fees";
 const POLY_MIN_MARKET_BUY_DOLLARS = 1;
-const EXPECTED_EXECUTION_VERSION = "open-close-polymarket-sdk-v2-buy-sell";
+const EXPECTED_EXECUTION_VERSION = "low-latency-ack-v2";
 
 function loadFees(): FeeConfig {
   try {
