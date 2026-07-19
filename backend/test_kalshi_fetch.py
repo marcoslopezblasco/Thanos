@@ -14,6 +14,28 @@ class _FakeClient:
         return False
 
 
+def test_normalize_market_keeps_parent_event_context_for_side_market():
+    market = kalshi._normalize_market(
+        {
+            "ticker": "KXPM-ANDY",
+            "event_ticker": "KXPM",
+            "title": "Who will be the next UK Prime Minister?",
+            "yes_sub_title": "Andy Burnham",
+            "status": "active",
+        },
+        event_title="Who will be the next UK Prime Minister?",
+        event_category="Politics",
+    )
+
+    assert market["title"] == "Who will be the next UK Prime Minister? — Andy Burnham"
+    assert market["event_title"] == "Who will be the next UK Prime Minister?"
+    assert market["subtitle"] == "Andy Burnham"
+
+
+def test_normalize_market_does_not_duplicate_candidate_already_in_parent_title():
+    assert kalshi._combined_market_title("Will Andy Burnham be PM?", "Andy Burnham") == "Will Andy Burnham be PM?"
+
+
 def test_dated_search_uses_one_market_pagination_path(monkeypatch):
     calls = {"market_pages": 0, "events": 0, "windows": 0}
 

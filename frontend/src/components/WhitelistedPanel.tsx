@@ -27,7 +27,7 @@ interface DepthSide {
   reason?: string;
 }
 
-type SortField = "polymarket" | "kalshi" | "edge" | "closes" | "addedAt";
+type SortField = "polymarket" | "kalshi" | "edge" | "apy" | "closes" | "addedAt";
 type SortDir = "asc" | "desc";
 
 interface FeeConfig {
@@ -110,6 +110,7 @@ interface WhitelistedPanelProps {
   pairsRefreshing?: boolean;
   pairsStreamConnected?: boolean;
   pairsSnapshotReady?: boolean;
+  pairsStreamStatus?: Record<string, unknown> | null;
   onRecordPosition?: (pos: Omit<ArbitragePosition, "id" | "addedAt" | "status">) => void;
 }
 
@@ -126,6 +127,7 @@ export function WhitelistedPanel({
   pairsRefreshing = false,
   pairsStreamConnected = false,
   pairsSnapshotReady = false,
+  pairsStreamStatus = null,
   onRecordPosition,
 }: WhitelistedPanelProps) {
   const [sortField, setSortField] = useState<SortField>("addedAt");
@@ -136,6 +138,9 @@ export function WhitelistedPanel({
   const [depthScanning, setDepthScanning] = useState<Record<string, boolean>>({});
   const [removingOldPairs, setRemovingOldPairs] = useState(false);
   const [fees] = useState<FeeConfig>(loadFees);
+  const polyStreamConnected = pairsStreamStatus?.polymarketConnected === true;
+  const kalshiStreamConnected = pairsStreamStatus?.kalshiConnected === true;
+  const venuesLive = polyStreamConnected && kalshiStreamConnected;
 
   // liveMarkets take priority over allMarkets for price display
   const liveById = useMemo(() => {
@@ -152,7 +157,7 @@ export function WhitelistedPanel({
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
     } else {
       setSortField(field);
-      setSortDir(field === "edge" ? "desc" : "asc");
+      setSortDir(field === "edge" || field === "apy" ? "desc" : "asc");
     }
   }
 
@@ -182,6 +187,12 @@ export function WhitelistedPanel({
         const edgeA = polyA && kalshiA ? computeEdge(polyA, kalshiA, fees, a.yesMapping) : null;
         const edgeB = polyB && kalshiB ? computeEdge(polyB, kalshiB, fees, b.yesMapping) : null;
         cmp = (edgeA ?? -Infinity) - (edgeB ?? -Infinity);
+      } else if (sortField === "apy") {
+        const candidateA = venuesLive && polyA && kalshiA ? bestEdgeCandidate(polyA, kalshiA, fees, a.yesMapping) : null;
+        const candidateB = venuesLive && polyB && kalshiB ? bestEdgeCandidate(polyB, kalshiB, fees, b.yesMapping) : null;
+        const apyA = candidateA ? projectedApy(candidateA, polyA?.end_date, kalshiA?.end_date) : null;
+        const apyB = candidateB ? projectedApy(candidateB, polyB?.end_date, kalshiB?.end_date) : null;
+        cmp = (apyA?.annualYield ?? -Infinity) - (apyB?.annualYield ?? -Infinity);
       } else if (sortField === "closes") {
         const dateA = closeSortDate(polyA, kalshiA);
         const dateB = closeSortDate(polyB, kalshiB);
@@ -191,7 +202,7 @@ export function WhitelistedPanel({
       }
       return sortDir === "asc" ? cmp : -cmp;
     });
-  }, [pairs, sortField, sortDir, allMarkets, liveById, fees]);
+  }, [pairs, sortField, sortDir, allMarkets, liveById, fees, venuesLive]);
 
   const cleanupPairIds = useMemo(() => {
     if (!pairsSnapshotReady) return [];
@@ -283,13 +294,21 @@ export function WhitelistedPanel({
           {pairs.length > 0 && (
             <span
               className={`rounded border px-2 py-1 text-[10px] font-bold ${
-                pairsStreamConnected
+                pairsStreamConnected && venuesLive
                   ? "border-green-800 bg-green-950/30 text-green-300"
+                  : pairsStreamConnected
+                    ? "border-red-800 bg-red-950/40 text-red-300"
                   : "border-gray-700 bg-gray-800/50 text-gray-500"
               }`}
-              title={pairsStreamConnected ? "Whitelisted prices are receiving WebSocket snapshots" : "WebSocket stream disconnected; refresh uses REST fallback"}
+              title={
+                !pairsStreamConnected
+                  ? "Browser websocket disconnected"
+                  : venuesLive
+                    ? "Browser, Polymarket, and Kalshi websocket feeds are connected"
+                    : `Venue feed disconnected: ${!polyStreamConnected ? "Polymarket" : "Kalshi"}; spreads are suppressed`
+              }
             >
-              WS
+              {pairsStreamConnected && !venuesLive ? "WS PARTIAL" : "WS"}
             </span>
           )}
           <button
@@ -337,13 +356,14 @@ export function WhitelistedPanel({
           <table className="w-full text-xs" style={{ minWidth: "900px" }}>
             <thead className="sticky top-0 bg-gray-900 z-10">
               <tr className="border-b border-gray-700 text-left text-[11px] uppercase tracking-wide">
-                {(["polymarket", "kalshi", "edge", "closes"] as SortField[]).map((field) => (
+                {(["polymarket", "kalshi", "edge", "apy", "closes"] as SortField[]).map((field) => (
                   <th
                     key={field}
                     onClick={() => handleSort(field)}
                     className={`px-2 py-1.5 cursor-pointer select-none hover:text-white transition-colors ${
                       sortField === field ? "text-gray-200" : "text-gray-500"
-                    } ${field === "edge" ? "w-[8%] text-center" : field === "closes" ? "w-[12%] text-right" : "w-[22%]"}`}
+                    } ${field === "edge" || field === "apy" ? "w-[8%] text-center" : field === "closes" ? "w-[12%] text-right" : "w-[20%]"}`}
+                    title={field === "apy" ? "Net return on deployed capital, prorated to one year using the later closing leg" : undefined}
                   >
                     {field.charAt(0).toUpperCase() + field.slice(1)}
                     <SortIcon field={field} />
@@ -359,21 +379,24 @@ export function WhitelistedPanel({
                 const poly = marketById(pair.polyId, "polymarket");
                 const kalshi = marketById(pair.kalshiId, "kalshi");
                 const yesMapping = normalizedYesMapping(pair.yesMapping);
-                const edgeCandidate = poly && kalshi ? bestEdgeCandidate(poly, kalshi, fees, yesMapping) : null;
+                const edgeCandidate = poly && kalshi && venuesLive ? bestEdgeCandidate(poly, kalshi, fees, yesMapping) : null;
                 const edgeGross = edgeCandidate?.grossEdge ?? null;
                 const edgeNet = edgeCandidate?.netEdge ?? null;
+                const apy = edgeCandidate ? projectedApy(edgeCandidate, poly?.end_date, kalshi?.end_date) : null;
                 const edgeUnavailableReason = !poly
                   ? "Polymarket live data unavailable for this whitelisted ID"
                   : !kalshi
                     ? "Kalshi live data unavailable for this whitelisted ticker"
-                    : "Neither direction has complete buyable ask prices";
+                    : !venuesLive
+                      ? `Live venue feed unavailable (${!polyStreamConnected ? "Polymarket" : "Kalshi"})`
+                      : "Neither direction has complete buyable ask prices";
                 const settling = getSettlingState(poly, kalshi, poly?.end_date ?? "", kalshi?.end_date ?? "");
                 const oldPair = isOldPair(poly, kalshi);
                 const polyEndDate = poly?.end_date ?? "";
                 const kalshiEndDate = kalshi?.end_date ?? "";
                 const betRaw = parseFloat(betSizes[pair.id] ?? "");
                 const betValid = betRaw > 0;
-                const calc = betValid && poly && kalshi ? calcTrade(poly, kalshi, betRaw, fees, yesMapping) : null;
+                const calc = betValid && poly && kalshi && venuesLive ? calcTrade(poly, kalshi, betRaw, fees, yesMapping) : null;
                 const hasEdge = edgeNet !== null && edgeNet > 0;
                 const canOpen = betValid && calc !== null && hasEdge && !oldPair;
                 const depthResult = depthResults[pair.id];
@@ -450,6 +473,26 @@ export function WhitelistedPanel({
                         <div className={`mt-0.5 font-mono text-[10px] leading-tight ${calc.netProfit > 0 ? "text-green-500" : "text-red-400"}`}>
                           {calc.netProfit >= 0 ? "+" : ""}${calc.netProfit.toFixed(2)}
                         </div>
+                      )}
+                    </td>
+
+                    {/* Annualized yield, held until the later-closing leg */}
+                    <td className="px-2 py-1 text-center align-top">
+                      {apy ? (
+                        <span
+                          className={`rounded px-1.5 py-[1px] font-mono text-[11px] font-bold ${
+                            apy.annualYield > 0.2
+                              ? "bg-green-900/50 text-green-300"
+                              : apy.annualYield < 0
+                                ? "bg-red-900/50 text-red-300"
+                                : "bg-gray-700 text-gray-400"
+                          }`}
+                          title={`Net ROI: ${formatSignedPercent(apy.netRoi)}\nHolding period: ${apy.days.toFixed(1)} days\nLater close: ${formatDate(apy.laterClose)}\nAPY projection: net ROI × 365 / holding days (simple prorating, no reinvestment assumed)`}
+                        >
+                          {formatProjectedYield(apy.annualYield)}
+                        </span>
+                      ) : (
+                        <span className="text-gray-600 text-xs cursor-help" title="APY requires a live edge and a future closing date for both legs">—</span>
                       )}
                     </td>
 
@@ -1234,6 +1277,40 @@ function edgeTooltip(
 
 function formatSignedPercent(value: number): string {
   return `${value > 0 ? "+" : ""}${(value * 100).toFixed(1)}%`;
+}
+
+function projectedApy(
+  candidate: EdgeCandidate,
+  polyEndDate?: string,
+  kalshiEndDate?: string,
+): { annualYield: number; netRoi: number; days: number; laterClose: string } | null {
+  const polyClose = Date.parse(polyEndDate ?? "");
+  const kalshiClose = Date.parse(kalshiEndDate ?? "");
+  if (!Number.isFinite(polyClose) || !Number.isFinite(kalshiClose)) return null;
+
+  const laterCloseMs = Math.max(polyClose, kalshiClose);
+  const holdingMs = laterCloseMs - Date.now();
+  const netCostPerContract = 1 - candidate.netEdge;
+  if (holdingMs <= 0 || netCostPerContract <= 0) return null;
+
+  const days = holdingMs / 86_400_000;
+  const netRoi = candidate.netEdge / netCostPerContract;
+  const annualYield = netRoi * (365 / days);
+  if (!Number.isFinite(annualYield)) return null;
+  return {
+    annualYield,
+    netRoi,
+    days,
+    laterClose: new Date(laterCloseMs).toISOString(),
+  };
+}
+
+function formatProjectedYield(value: number): string {
+  const pct = value * 100;
+  const sign = pct > 0 ? "+" : "";
+  if (Math.abs(pct) >= 1_000_000) return `${sign}${(pct / 1_000_000).toFixed(1)}M%`;
+  if (Math.abs(pct) >= 10_000) return `${sign}${(pct / 1_000).toFixed(1)}K%`;
+  return `${sign}${pct.toFixed(1)}%`;
 }
 
 function normalizedYesMapping(value?: WhitelistedPair["yesMapping"]): "kalshi_yes" | "kalshi_no" {

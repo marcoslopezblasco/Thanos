@@ -292,6 +292,40 @@ def run_kalshi_preflight() -> dict[str, object]:
     return {"no_ask": no_ask, "no_bid": no_bid, "spend": spend, "loss": loss}
 
 
+def run_kalshi_no_fill() -> None:
+    market = _kalshi_market()
+    yes_ask = _kalshi_cents(market, "yes_ask", "yes_ask_dollars")
+    if yes_ask <= 1:
+        abort(f"Kalshi YES ask {yes_ask}c is too close to the 1c no-fill limit")
+    payload = {
+        "ticker": KALSHI_TICKER,
+        "client_order_id": str(uuid.uuid4()),
+        "side": "bid",
+        "count": "1.00",
+        "price": "0.01",
+        "time_in_force": "fill_or_kill",
+        "self_trade_prevention_type": "taker_at_cross",
+        "post_only": False,
+        "reduce_only": False,
+    }
+    resp = _kalshi_request("POST", "/portfolio/events/orders", json=payload)
+    if resp.status_code >= 400:
+        try:
+            error = resp.json().get("error") or {}
+        except Exception:
+            error = {}
+        code = str(error.get("code") or "")
+        message = str(error.get("message") or resp.text[:300])
+        if code in {"fill_or_kill_insufficient_resting_volume", "fok_not_filled"} or "fill" in message.lower():
+            print(f"KALSHI_NO_FILL_OK code={code or 'rejected'} message={message}")
+            return
+        abort(f"unexpected Kalshi no-fill response: HTTP {resp.status_code} {resp.text[:500]}")
+    order = resp.json()
+    if _kalshi_fill_count(order) > 0:
+        abort(f"unexpected Kalshi 1c smoke fill: {order}")
+    print(f"KALSHI_NO_FILL_OK status={order.get('status', 'unfilled')}")
+
+
 def _kalshi_create_order(payload: dict) -> dict:
     resp = _kalshi_request("POST", "/portfolio/events/orders", json=payload)
     if resp.status_code >= 400:
@@ -707,6 +741,8 @@ def main() -> None:
     elif mode == "kalshi-preflight":
         run_kalshi_preflight()
         print("KALSHI_PREFLIGHT_OK")
+    elif mode == "kalshi-no-fill":
+        run_kalshi_no_fill()
     elif mode == "kalshi-live":
         loss = run_kalshi_live()
         if loss > MAX_TOTAL_LOSS:

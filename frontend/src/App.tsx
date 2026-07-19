@@ -20,7 +20,6 @@ const DEFAULT_FILTERS: MarketFilters = {
   endDateMax: "",
   volumeMin: 0,
   liquidityMin: 0,
-  maxPages: 5,
 };
 const EMPTY_MATCHES: MarketMatchMap = {};
 const EMPTY_KEY_SET = new Set<string>();
@@ -49,6 +48,7 @@ export default function App() {
     refreshing: pairsRefreshing,
     connected: pairsStreamConnected,
     snapshotReady: pairsSnapshotReady,
+    streamStatus: pairsStreamStatus,
     refresh: refreshPairs,
   } = useLivePairMarkets(pairs);
 
@@ -267,6 +267,7 @@ export default function App() {
               pairsRefreshing={pairsRefreshing}
               pairsStreamConnected={pairsStreamConnected}
               pairsSnapshotReady={pairsSnapshotReady}
+              pairsStreamStatus={pairsStreamStatus}
               onRecordPosition={addPosition}
             />
           )}

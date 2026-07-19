@@ -78,7 +78,7 @@ export function FilterBar({
           onClick={() => onRefresh(false)}
           disabled={loading}
           className="px-5 py-2 bg-blue-600 hover:bg-blue-500 disabled:bg-gray-700 disabled:text-gray-500 text-white font-medium rounded-lg transition-colors flex items-center gap-2"
-          title="Use the 5-minute cache when these filters were recently loaded; otherwise fetch both venues"
+          title="Search the locally stored exhaustive market catalogs"
         >
           {loading ? (
             <>
@@ -96,7 +96,7 @@ export function FilterBar({
           onClick={() => onRefresh(true)}
           disabled={loading}
           className="px-4 py-2 bg-gray-700 hover:bg-gray-600 disabled:bg-gray-800 disabled:text-gray-600 text-gray-300 text-sm rounded-lg transition-colors"
-          title="Bypass fresh cache; falls back to older cached data if an upstream API fails"
+          title="Run a new exhaustive catalog crawl before showing results"
         >
           Force Refresh
         </button>
@@ -143,18 +143,6 @@ export function FilterBar({
             className="w-28 px-3 py-1.5 bg-gray-800 border border-gray-700 rounded text-gray-100 focus:outline-none focus:ring-1 focus:ring-blue-500"
           />
         </div>
-        <div className="flex items-center gap-2" title="Higher values search more venue pages. Polymarket uses this as a total discovery budget across sort modes.">
-          <label className="text-gray-400 whitespace-nowrap">Max pages:</label>
-          <input
-            type="number"
-            min="1"
-            step="5"
-            value={filters.maxPages || ""}
-            onChange={(e) => updateFilter("maxPages", Number(e.target.value) || 5)}
-            placeholder="5"
-            className="w-20 px-3 py-1.5 bg-gray-800 border border-gray-700 rounded text-gray-100 focus:outline-none focus:ring-1 focus:ring-blue-500"
-          />
-        </div>
       </div>
 
       {lastRefreshed && (
@@ -162,7 +150,7 @@ export function FilterBar({
           <span>Last refreshed: {lastRefreshed.toLocaleTimeString()}</span>
           {(fromCache.poly || fromCache.kalshi) && (
             <span className="text-yellow-600">
-              (served from 5-minute cache{fromCache.poly && fromCache.kalshi ? " - both" : fromCache.poly ? " - Poly" : " - Kalshi"})
+              (served from local catalog{fromCache.poly && fromCache.kalshi ? " - both" : fromCache.poly ? " - Poly" : " - Kalshi"})
             </span>
           )}
         </div>

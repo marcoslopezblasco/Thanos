@@ -35,6 +35,15 @@ interface IndexedRow {
   searchableText: string;
 }
 
+function displayMarketTitle(market: Market): string {
+  if (market.source !== "kalshi") return market.title;
+  const parent = (market.event_title || "").trim();
+  const candidate = (market.subtitle || market.title || "").trim();
+  if (!parent) return candidate || market.title;
+  if (!candidate || parent.toLocaleLowerCase().includes(candidate.toLocaleLowerCase())) return parent;
+  return `${parent} — ${candidate}`;
+}
+
 const MATCH_COLORS = [
   {
     row: "bg-purple-950/25 hover:bg-purple-900/40 border-l-2 border-l-purple-500 border-b-purple-800/60",
@@ -183,7 +192,7 @@ export function MarketTable({
 
       let cmp = 0;
       if (sortField === "title") {
-        cmp = a.market.title.localeCompare(b.market.title);
+        cmp = displayMarketTitle(a.market).localeCompare(displayMarketTitle(b.market));
       } else if (sortField === "end_date") {
         cmp = (a.market.end_date || "").localeCompare(b.market.end_date || "");
       } else {
@@ -318,6 +327,7 @@ export function MarketTable({
         <tbody>
           {visibleRows.map((row) => {
             const market = row.market;
+            const displayedTitle = displayMarketTitle(market);
             const match = suggestedMatches[row.key];
             const matchColor = match ? MATCH_COLORS[match.colorIndex] : null;
             const aiReview = bestReviewForMatch(match, pairReviews);
@@ -361,8 +371,11 @@ export function MarketTable({
                     {interested && (
                       <span className="shrink-0 text-amber-400 text-xs">&#9733;</span>
                     )}
-                    <span className={`truncate ${matchColor ? matchColor.title : "text-gray-100"}`}>
-                      {market.title}
+                    <span
+                      className={`truncate ${matchColor ? matchColor.title : "text-gray-100"}`}
+                      title={displayedTitle}
+                    >
+                      {displayedTitle}
                     </span>
                     {isSelected && showWhitelistAction && onWhitelist && (
                       <button

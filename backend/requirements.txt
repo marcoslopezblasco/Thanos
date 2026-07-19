@@ -5,4 +5,5 @@ python-dotenv
 cryptography
 polymarket-client>=0.1.0b12
 py-builder-relayer-client
+poly-eip712-structs
 websockets

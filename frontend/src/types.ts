@@ -16,6 +16,7 @@ export interface Market {
   condition_id: string;
   rules: string;
   event_title: string;
+  subtitle?: string;
   outcomes: string[];
   fees_enabled?: boolean;
   fee_type?: string;
@@ -158,7 +159,6 @@ export interface MarketFilters {
   endDateMax: string;
   volumeMin: number;
   liquidityMin: number;
-  maxPages: number;
 }
 
 export type BotMode = "off" | "test" | "on";
@@ -194,6 +194,10 @@ export interface BotSettings {
   max_consecutive_failures: number;
   stop_on_api_error: boolean;
   market_data_max_age_ms: number;
+  execution_max_book_skew_ms: number;
+  execution_exact_book_fallback: boolean;
+  execution_latency_warn_ms: number;
+  dynamic_minimum_sizing: boolean;
   balance_cache_seconds: number;
   execution_strategy: "sequential" | "concurrent_fok";
   telegram_enabled: boolean;

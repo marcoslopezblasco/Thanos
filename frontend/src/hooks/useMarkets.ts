@@ -28,7 +28,6 @@ function buildQueryParams(filters: MarketFilters, forceRefresh: boolean): string
   if (filters.endDateMax) params.set("end_date_max", filters.endDateMax);
   if (filters.volumeMin > 0) params.set("volume_min", String(filters.volumeMin));
   if (filters.liquidityMin > 0) params.set("liquidity_min", String(filters.liquidityMin));
-  if (filters.maxPages > 0) params.set("max_pages", String(filters.maxPages));
   if (forceRefresh) params.set("force_refresh", "true");
   return params.toString();
 }
@@ -48,7 +47,7 @@ async function readApiError(response: Response, label: string): Promise<string> 
   }
 
   if (detail === `${response.status}` && response.status === 504) {
-    detail = "request timed out before both venues returned clean data (HTTP 504). Try Refresh again or lower Max pages.";
+    detail = "request timed out before both venue catalogs returned clean data (HTTP 504). Try Refresh again.";
   }
 
   return `${label} API error: ${detail}`;
@@ -67,6 +66,20 @@ async function fetchVenue(url: string, label: string): Promise<VenueResult> {
   }
 }
 
+async function waitForCatalogRefresh(timeoutMs = 120_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  await new Promise((resolve) => window.setTimeout(resolve, 250));
+  while (Date.now() < deadline) {
+    const response = await fetch("/api/markets/catalog/status");
+    if (!response.ok) return;
+    const status = await response.json();
+    const venues = status?.venues ?? {};
+    if (venues.polymarket?.running !== true && venues.kalshi?.running !== true) return;
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
+  }
+  throw new Error("Exhaustive market catalog refresh timed out after 120 seconds");
+}
+
 export function useMarkets(): UseMarketsReturn {
   const [polymarkets, setPolymarkets] = useState<Market[]>([]);
   const [kalshiMarkets, setKalshiMarkets] = useState<Market[]>([]);
@@ -82,11 +95,19 @@ export function useMarkets(): UseMarketsReturn {
     setWarning(null);
 
     try {
-      const qs = buildQueryParams(filters, forceRefresh);
-      const [polyResult, kalshiResult] = await Promise.all([
+      let qs = buildQueryParams(filters, forceRefresh);
+      let [polyResult, kalshiResult] = await Promise.all([
         fetchVenue(`/api/markets/polymarket?${qs}`, "Polymarket"),
         fetchVenue(`/api/markets/kalshi?${qs}`, "Kalshi"),
       ]);
+      if (forceRefresh) {
+        await waitForCatalogRefresh();
+        qs = buildQueryParams(filters, false);
+        [polyResult, kalshiResult] = await Promise.all([
+          fetchVenue(`/api/markets/polymarket?${qs}`, "Polymarket"),
+          fetchVenue(`/api/markets/kalshi?${qs}`, "Kalshi"),
+        ]);
+      }
 
       const failedReads = [
         polyResult.ok ? null : polyResult.error,

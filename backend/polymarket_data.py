@@ -8,6 +8,7 @@ import httpx
 
 BASE_URL = "https://gamma-api.polymarket.com"
 MARKETS_ENDPOINT = f"{BASE_URL}/markets"
+MARKETS_KEYSET_ENDPOINT = f"{BASE_URL}/markets/keyset"
 DISCOVERY_ORDERS = ("volumeNum", "volume24hr", "liquidityNum", "updatedAt")
 MARKET_PAGE_LIMIT = 100
 POLY_RATE_LIMIT_ATTEMPTS = 5
@@ -412,6 +413,64 @@ async def fetch_all_markets(
             page_budget -= pages_used
 
     return sorted(markets_by_id.values(), key=lambda m: m["volume"], reverse=True)
+
+
+async def fetch_market_catalog(max_pages: int = 10_000) -> tuple[list[dict], bool, int]:
+    """Crawl every active Gamma market using stable keyset pagination."""
+    markets_by_id: dict[str, dict] = {}
+    cursor = ""
+    pages_used = 0
+    complete = False
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        for _ in range(max_pages):
+            data = await _get_json(
+                client,
+                MARKETS_KEYSET_ENDPOINT,
+                params={
+                    "limit": MARKET_PAGE_LIMIT,
+                    "active": "true",
+                    "closed": "false",
+                    "ascending": "true",
+                    **({"after_cursor": cursor} if cursor else {}),
+                },
+            )
+            pages_used += 1
+            if not isinstance(data, dict):
+                break
+            raw_markets = data.get("markets", [])
+            for raw in raw_markets:
+                market = _normalize_market(raw)
+                if market.get("id"):
+                    markets_by_id[market["id"]] = market
+            cursor = str(data.get("next_cursor") or "")
+            if not cursor:
+                complete = True
+                break
+    return sorted(markets_by_id.values(), key=lambda market: market["volume"], reverse=True), complete, pages_used
+
+
+async def iter_market_catalog_pages(max_pages: int = 10_000):
+    """Yield normalized keyset pages so exhaustive crawls use bounded memory."""
+    cursor = ""
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        for page_number in range(1, max_pages + 1):
+            data = await _get_json(
+                client,
+                MARKETS_KEYSET_ENDPOINT,
+                params={
+                    "limit": MARKET_PAGE_LIMIT,
+                    "active": "true",
+                    "closed": "false",
+                    "ascending": "true",
+                    **({"after_cursor": cursor} if cursor else {}),
+                },
+            )
+            raw_markets = data.get("markets", []) if isinstance(data, dict) else []
+            markets = [_normalize_market(raw) for raw in raw_markets]
+            cursor = str(data.get("next_cursor") or "") if isinstance(data, dict) else ""
+            yield markets, page_number, not bool(cursor)
+            if not cursor:
+                return
 
 
 async def fetch_balance() -> dict:

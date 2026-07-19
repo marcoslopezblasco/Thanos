@@ -12,12 +12,20 @@ from bot_engine import BotModeRequest, BotSettingsUpdate, bot_controller
 from polymarket_data import fetch_all_markets as fetch_polymarket, fetch_balance as fetch_poly_balance
 from kalshi import BASE_URL as KALSHI_BASE_URL, _build_auth_headers as kalshi_auth_headers, fetch_all_markets as fetch_kalshi, fetch_balance as fetch_kalshi_balance
 from market_stream import market_stream
+from market_catalog import filter_catalog, market_catalog
 from node_role import is_primary_node, node_role, primary_required_message
 from cache import cache
 from polymarket_redeemer import polymarket_redeemer
 from settlement_reconciler import settlement_reconciler
 from store import store
-from trading import EXECUTION_VERSION, CloseTradeRequest, OpenTradeRequest, execute_close_trade, execute_open_trade
+from trading import (
+    EXECUTION_VERSION,
+    CloseTradeRequest,
+    OpenTradeRequest,
+    PendingPolymarketOrderError,
+    execute_close_trade,
+    execute_open_trade,
+)
 
 app = FastAPI(title="Arbitroly - Arb Market Explorer")
 
@@ -71,6 +79,7 @@ async def _fetch_markets(
 
 @app.on_event("startup")
 async def startup_event():
+    await market_catalog.start()
     await market_stream.start()
     if is_primary_node():
         await bot_controller.start()
@@ -85,6 +94,7 @@ async def shutdown_event():
         await polymarket_redeemer.shutdown()
         await bot_controller.shutdown()
     await market_stream.shutdown()
+    await market_catalog.shutdown()
 
 
 def _require_primary_node(action: str) -> None:
@@ -99,38 +109,29 @@ async def get_polymarket_markets(
     end_date_max: str = Query(default="", description="ISO8601 max end date, e.g. 2026-07-01"),
     volume_min: float = Query(default=0, description="Minimum volume in USD"),
     liquidity_min: float = Query(default=0, description="Minimum liquidity in USD"),
-    max_pages: int = Query(default=5, ge=1, description="Max pages to fetch from upstream API"),
-    force_refresh: bool = Query(default=False, description="Bypass cache"),
+    max_pages: int = Query(default=5, ge=1, description="Deprecated; catalog crawls are exhaustive"),
+    force_refresh: bool = Query(default=False, description="Run a new exhaustive catalog crawl"),
 ):
-    filters = dict(
-        end_date_min=end_date_min or None,
-        end_date_max=end_date_max or None,
-        volume_min=volume_min if volume_min > 0 else None,
-        liquidity_min=liquidity_min if liquidity_min > 0 else None,
-        max_pages=max_pages,
+    del max_pages
+    if force_refresh:
+        asyncio.create_task(market_catalog.refresh("polymarket"))
+    status = market_catalog.status()["venues"]["polymarket"]
+    catalog_markets = store.list_market_catalog("polymarket")
+    if not catalog_markets:
+        catalog_markets = await fetch_polymarket(max_pages=5)
+    markets = filter_catalog(
+        catalog_markets, search=search,
+        end_date_min=end_date_min, end_date_max=end_date_max,
+        volume_min=volume_min, liquidity_min=liquidity_min,
     )
-
-    markets, from_cache, warning = await _fetch_markets(
-        "Polymarket",
-        fetch_polymarket,
-        cache.get_polymarket,
-        cache.get_polymarket_stale,
-        cache.set_polymarket,
-        lambda: cache.poly_age_seconds,
-        filters,
-        force_refresh,
-    )
-
-    if search:
-        search_lower = search.lower()
-        markets = [m for m in markets if search_lower in m["title"].lower()]
 
     return {
         "markets": markets,
         "count": len(markets),
-        "from_cache": from_cache,
-        "cache_age_seconds": cache.poly_age_seconds,
-        "warning": warning,
+        "from_cache": True,
+        "cache_age_seconds": None,
+        "warning": status.get("error"),
+        "catalog": status,
     }
 
 
@@ -141,39 +142,35 @@ async def get_kalshi_markets(
     end_date_max: str = Query(default="", description="ISO8601 max end date, e.g. 2026-07-01"),
     volume_min: float = Query(default=0, description="Minimum volume in USD"),
     liquidity_min: float = Query(default=0, description="Minimum liquidity in USD"),
-    max_pages: int = Query(default=5, ge=1, description="Max pages to fetch from upstream API"),
-    force_refresh: bool = Query(default=False, description="Bypass cache"),
+    max_pages: int = Query(default=5, ge=1, description="Deprecated; catalog crawls are exhaustive"),
+    force_refresh: bool = Query(default=False, description="Run a new exhaustive catalog crawl"),
 ):
-    filters = dict(
-        end_date_min=end_date_min or None,
-        end_date_max=end_date_max or None,
-        volume_min=volume_min if volume_min > 0 else None,
-        liquidity_min=liquidity_min if liquidity_min > 0 else None,
-        max_pages=max_pages,
+    del max_pages
+    if force_refresh:
+        asyncio.create_task(market_catalog.refresh("kalshi"))
+    status = market_catalog.status()["venues"]["kalshi"]
+    catalog_markets = store.list_market_catalog("kalshi")
+    if not catalog_markets:
+        catalog_markets = await fetch_kalshi(max_pages=5)
+    markets = filter_catalog(
+        catalog_markets, search=search,
+        end_date_min=end_date_min, end_date_max=end_date_max,
+        volume_min=volume_min, liquidity_min=liquidity_min,
     )
-
-    markets, from_cache, warning = await _fetch_markets(
-        "Kalshi",
-        fetch_kalshi,
-        cache.get_kalshi,
-        cache.get_kalshi_stale,
-        cache.set_kalshi,
-        lambda: cache.kalshi_age_seconds,
-        filters,
-        force_refresh,
-    )
-
-    if search:
-        search_lower = search.lower()
-        markets = [m for m in markets if search_lower in m["title"].lower()]
 
     return {
         "markets": markets,
         "count": len(markets),
-        "from_cache": from_cache,
-        "cache_age_seconds": cache.kalshi_age_seconds,
-        "warning": warning,
+        "from_cache": True,
+        "cache_age_seconds": None,
+        "warning": status.get("error"),
+        "catalog": status,
     }
+
+
+@app.get("/api/markets/catalog/status")
+async def get_market_catalog_status():
+    return market_catalog.status()
 
 
 @app.get("/api/markets/pairs")
@@ -419,6 +416,16 @@ async def open_trade(req: OpenTradeRequest):
         )
     try:
         return await execute_open_trade(req)
+    except PendingPolymarketOrderError as exc:
+        raise HTTPException(
+            status_code=202,
+            detail={
+                "message": str(exc),
+                "execution_version": EXECUTION_VERSION,
+                "intentId": exc.intent_id,
+                "orderId": exc.order_id,
+            },
+        ) from exc
     except Exception as exc:
         store.release_live_pair_claim(req.poly_id, req.kalshi_id, claim_owner)
         raise HTTPException(

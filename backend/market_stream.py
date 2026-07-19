@@ -149,6 +149,7 @@ class MarketStream:
         self._poly_books: dict[str, Book] = {}
         self._kalshi_books: dict[str, dict[str, list[tuple[float, float]]]] = {}
         self._kalshi_resyncing: set[str] = set()
+        self._http_client: httpx.AsyncClient | None = None
         self._sequence = 0
         self._update_history: deque[dict[str, Any]] = deque(maxlen=512)
         self._status: dict[str, Any] = {
@@ -169,6 +170,11 @@ class MarketStream:
         if self._task and not self._task.done():
             return
         self._status["running"] = True
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(2.0, connect=1.0),
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=40, keepalive_expiry=30.0),
+            )
         self._task = asyncio.create_task(self._manager_loop())
 
     async def shutdown(self) -> None:
@@ -177,7 +183,124 @@ class MarketStream:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
         self._status["running"] = False
+
+    async def execution_pair_snapshot(
+        self,
+        poly_id: str,
+        kalshi_id: str,
+        *,
+        max_age_ms: int,
+        max_skew_ms: int,
+        exact_fallback: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Return one coherent, book-backed pair snapshot for order submission.
+
+        This never calls the broad market-list APIs. If the websocket snapshot is
+        outside the latency budget, it refreshes only the exact order books over
+        the persistent HTTP client and validates the resulting timestamps.
+        """
+        started = asyncio.get_running_loop().time()
+        poly, kalshi, meta = await self._cached_execution_pair(poly_id, kalshi_id)
+        refreshed = False
+        if not self._snapshot_within_budget(meta, max_age_ms, max_skew_ms):
+            if not exact_fallback:
+                raise ValueError(self._snapshot_budget_error(meta, max_age_ms, max_skew_ms))
+            await self.refresh_pair_books(poly_id, kalshi_id)
+            refreshed = True
+            poly, kalshi, meta = await self._cached_execution_pair(poly_id, kalshi_id)
+        if not self._snapshot_within_budget(meta, max_age_ms, max_skew_ms):
+            raise ValueError(self._snapshot_budget_error(meta, max_age_ms, max_skew_ms))
+        meta.update({
+            "exactBookRefresh": refreshed,
+            "snapshotAcquireMs": round((asyncio.get_running_loop().time() - started) * 1000, 3),
+        })
+        return poly, kalshi, meta
+
+    async def refresh_pair_books(self, poly_id: str, kalshi_id: str) -> None:
+        async with self._lock:
+            tokens = dict(self._poly_market_tokens.get(str(poly_id)) or {})
+        if not tokens.get("YES") or not tokens.get("NO"):
+            raise ValueError(f"Polymarket tokens unavailable for {poly_id}")
+        client = await self._persistent_http_client()
+        yes_result, no_result, kalshi_result = await asyncio.gather(
+            self._fetch_poly_book(client, tokens["YES"], strict=True),
+            self._fetch_poly_book(client, tokens["NO"], strict=True),
+            self._fetch_kalshi_book(client, str(kalshi_id), strict=True),
+        )
+        async with self._lock:
+            self._poly_books[tokens["YES"]] = yes_result
+            self._poly_books[tokens["NO"]] = no_result
+            self._kalshi_books[str(kalshi_id)] = kalshi_result
+            poly_market_id = self._touch_poly_market_for_token(tokens["YES"], source="rest-exact")
+            self._touch_poly_market_for_token(tokens["NO"], source="rest-exact")
+            kalshi_market_id = self._touch_kalshi_market_from_book(str(kalshi_id), source="rest-exact")
+        await self._notify_update(
+            changed_poly_ids=[poly_market_id] if poly_market_id else [],
+            changed_kalshi_ids=[kalshi_market_id] if kalshi_market_id else [],
+        )
+
+    async def _persistent_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(2.0, connect=1.0),
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=40, keepalive_expiry=30.0),
+            )
+        return self._http_client
+
+    async def _cached_execution_pair(
+        self, poly_id: str, kalshi_id: str
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        async with self._lock:
+            poly = _copy_market(self._poly_markets.get(str(poly_id), {}))
+            kalshi = _copy_market(self._kalshi_markets.get(str(kalshi_id), {}))
+            sequence = self._sequence
+        if not poly or not kalshi:
+            raise ValueError("Execution snapshot is missing one or both markets")
+        now = datetime.now(timezone.utc)
+        poly_at = self._parse_timestamp(poly.get("live_updated_at"))
+        kalshi_at = self._parse_timestamp(kalshi.get("live_updated_at"))
+        poly_age = (now - poly_at).total_seconds() * 1000 if poly_at else float("inf")
+        kalshi_age = (now - kalshi_at).total_seconds() * 1000 if kalshi_at else float("inf")
+        skew = abs((poly_at - kalshi_at).total_seconds() * 1000) if poly_at and kalshi_at else float("inf")
+        return poly, kalshi, {
+            "sequence": sequence,
+            "capturedAt": now.isoformat(),
+            "polyUpdatedAt": poly.get("live_updated_at"),
+            "kalshiUpdatedAt": kalshi.get("live_updated_at"),
+            "polySource": poly.get("live_source"),
+            "kalshiSource": kalshi.get("live_source"),
+            "polyAgeMs": round(poly_age, 3),
+            "kalshiAgeMs": round(kalshi_age, 3),
+            "bookSkewMs": round(skew, 3),
+        }
+
+    @staticmethod
+    def _parse_timestamp(value: Any) -> datetime | None:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+    @staticmethod
+    def _snapshot_within_budget(meta: dict[str, Any], max_age_ms: int, max_skew_ms: int) -> bool:
+        return (
+            float(meta.get("polyAgeMs", float("inf"))) <= max_age_ms
+            and float(meta.get("kalshiAgeMs", float("inf"))) <= max_age_ms
+            and float(meta.get("bookSkewMs", float("inf"))) <= max_skew_ms
+        )
+
+    @staticmethod
+    def _snapshot_budget_error(meta: dict[str, Any], max_age_ms: int, max_skew_ms: int) -> str:
+        return (
+            "Execution snapshot exceeds the latency budget: "
+            f"poly age {meta.get('polyAgeMs')} ms, Kalshi age {meta.get('kalshiAgeMs')} ms, "
+            f"book skew {meta.get('bookSkewMs')} ms; limits are age {max_age_ms} ms and skew {max_skew_ms} ms."
+        )
 
     def status(self) -> dict[str, Any]:
         return {
@@ -249,6 +372,7 @@ class MarketStream:
         poly_fee: float = 0.0,
         kalshi_fee: float = 0.0,
         yes_mapping: str = "kalshi_yes",
+        allow_rest_fallback: bool = True,
     ) -> dict:
         await self.ensure_targets([poly_id], [kalshi_id])
         await self._wait_for_cache([poly_id], [kalshi_id], 1.0)
@@ -278,6 +402,8 @@ class MarketStream:
             result["source"] = "websocket-cache"
             return result
 
+        if not allow_rest_fallback:
+            return {"source": "websocket-cache-incomplete", "A": {}, "B": {}}
         return await analyse_depth_rest(
             poly_id,
             kalshi_id,
@@ -481,9 +607,11 @@ class MarketStream:
                     changed_kalshi_ids.add(market_id)
         await self._notify_update(changed_poly_ids=changed_poly_ids, changed_kalshi_ids=changed_kalshi_ids)
 
-    async def _fetch_poly_book(self, client: httpx.AsyncClient, token_id: str) -> Book:
+    async def _fetch_poly_book(self, client: httpx.AsyncClient, token_id: str, *, strict: bool = False) -> Book:
         resp = await client.get(f"{poly_data.CLOB_BASE}/book", params={"token_id": token_id})
         if resp.status_code != 200:
+            if strict:
+                resp.raise_for_status()
             return {"asks": [], "bids": []}
         data = resp.json()
         book = {
@@ -493,7 +621,9 @@ class MarketStream:
         _sort_book(book)
         return book
 
-    async def _fetch_kalshi_book(self, client: httpx.AsyncClient, ticker: str) -> dict[str, list[tuple[float, float]]]:
+    async def _fetch_kalshi_book(
+        self, client: httpx.AsyncClient, ticker: str, *, strict: bool = False
+    ) -> dict[str, list[tuple[float, float]]]:
         path = f"/trade-api/v2/markets/{ticker}/orderbook"
         resp = await client.get(
             f"{kalshi_data.BASE_URL}/markets/{ticker}/orderbook",
@@ -501,6 +631,8 @@ class MarketStream:
             params={"depth": 50},
         )
         if resp.status_code != 200:
+            if strict:
+                resp.raise_for_status()
             return {"yes": [], "no": []}
         payload = resp.json().get("orderbook_fp") or resp.json().get("orderbook") or {}
         return {
@@ -584,15 +716,21 @@ class MarketStream:
                     await ws.close()
 
     async def _kalshi_loop(self, tickers: list[str]) -> None:
-        headers = kalshi_data._build_auth_headers("GET", "/trade-api/ws/v2")
-        if not headers:
-            self._status["lastError"] = "kalshi websocket: credentials unavailable"
-            return
         while tickers:
             ws = None
             try:
+                # The handshake signature contains a timestamp and must be
+                # regenerated for every reconnect. Reusing the first signature
+                # causes Kalshi to reject subsequent handshakes with HTTP 401.
+                headers = kalshi_data._build_auth_headers("GET", "/trade-api/ws/v2")
+                if not headers:
+                    self._status["lastError"] = "kalshi websocket: credentials unavailable"
+                    await asyncio.sleep(2.0)
+                    continue
                 ws = await self._connect_ws(KALSHI_WS_URL, headers=headers)
                 self._status["kalshiConnected"] = True
+                if str(self._status.get("lastError") or "").startswith("kalshi websocket:"):
+                    self._status["lastError"] = None
                 await ws.send(json.dumps({
                     "id": 1,
                     "cmd": "subscribe",
@@ -732,14 +870,16 @@ class MarketStream:
             return None
         yes_book = self._poly_books.get(tokens.get("YES", ""))
         no_book = self._poly_books.get(tokens.get("NO", ""))
-        if yes_book:
-            market["yes_ask"] = yes_book["asks"][0][0] if yes_book["asks"] else market.get("yes_ask", 0)
-            market["yes_bid"] = yes_book["bids"][0][0] if yes_book["bids"] else market.get("yes_bid", 0)
+        if yes_book is not None:
+            # An empty side is meaningful: the final resting level was removed.
+            # Retaining the previous quote here creates a phantom executable price.
+            market["yes_ask"] = yes_book["asks"][0][0] if yes_book["asks"] else 0.0
+            market["yes_bid"] = yes_book["bids"][0][0] if yes_book["bids"] else 0.0
             market["best_ask"] = market["yes_ask"]
             market["best_bid"] = market["yes_bid"]
-        if no_book:
-            market["no_ask"] = no_book["asks"][0][0] if no_book["asks"] else market.get("no_ask", 0)
-            market["no_bid"] = no_book["bids"][0][0] if no_book["bids"] else market.get("no_bid", 0)
+        if no_book is not None:
+            market["no_ask"] = no_book["asks"][0][0] if no_book["asks"] else 0.0
+            market["no_bid"] = no_book["bids"][0][0] if no_book["bids"] else 0.0
         market["live_source"] = source
         market["live_updated_at"] = _utc_now()
         return market_id
@@ -754,16 +894,14 @@ class MarketStream:
             return None
         yes_bid = _best_kalshi_bid(book.get("yes", []))
         no_bid = _best_kalshi_bid(book.get("no", []))
-        yes_ask = max(0.0, 1.0 - no_bid) if no_bid > 0 else _to_float(market.get("yes_ask"))
-        no_ask = max(0.0, 1.0 - yes_bid) if yes_bid > 0 else _to_float(market.get("no_ask"))
-        if yes_bid > 0:
-            market["yes_bid"] = yes_bid
-        if no_bid > 0:
-            market["no_bid"] = no_bid
-        if yes_ask > 0:
-            market["yes_ask"] = yes_ask
-        if no_ask > 0:
-            market["no_ask"] = no_ask
+        yes_ask = max(0.0, 1.0 - no_bid) if no_bid > 0 else 0.0
+        no_ask = max(0.0, 1.0 - yes_bid) if yes_bid > 0 else 0.0
+        # Unlike ticker messages, an order-book snapshot/delta is authoritative:
+        # zero means that side has no resting liquidity and must clear old quotes.
+        market["yes_bid"] = yes_bid
+        market["no_bid"] = no_bid
+        market["yes_ask"] = yes_ask
+        market["no_ask"] = no_ask
         market["best_ask"] = market.get("yes_ask", 0)
         market["best_bid"] = market.get("yes_bid", 0)
         market["live_source"] = source

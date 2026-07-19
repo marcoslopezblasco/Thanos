@@ -515,6 +515,7 @@ function scorePair(poly: IndexedMarket, kalshi: IndexedMarket) {
   };
 }
 
+
 function buildMatchMap(pairs: CandidatePair[]): MarketMatchMap {
   const map: MarketMatchMap = {};
   const colors = new Map<string, number>();

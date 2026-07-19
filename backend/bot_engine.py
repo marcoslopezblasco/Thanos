@@ -29,7 +29,9 @@ from trading import (
     CloseTradeRequest,
     CounterpartFillRequest,
     LiquidityMiss,
+    ExecutionSnapshotMiss,
     OneSidedOpenError,
+    PendingPolymarketOrderError,
     OpenTradeRequest,
     RecoverableExecutionMiss,
     execute_close_trade,
@@ -43,7 +45,7 @@ from trading import (
 BotMode = Literal["off", "test", "on"]
 ExecutionStrategy = Literal["sequential", "concurrent_fok"]
 _UNSET = object()
-BOT_OPEN_LIQUIDITY_BUFFER = Decimal("0.75")
+BOT_OPEN_LIQUIDITY_BUFFER = Decimal("0.50")
 BOT_OPEN_MAX_ATTEMPTS = 2
 BOT_OPEN_MISS_COOLDOWN_SECONDS = 45
 BOT_OPEN_COOLDOWNS_STATE_KEY = "bot_open_pair_cooldowns"
@@ -84,6 +86,10 @@ class BotSettingsUpdate(BaseModel):
     max_consecutive_failures: int | None = Field(default=None, ge=0)
     stop_on_api_error: bool | None = None
     market_data_max_age_ms: int | None = Field(default=None, ge=100, le=60_000)
+    execution_max_book_skew_ms: int | None = Field(default=None, ge=0, le=60_000)
+    execution_exact_book_fallback: bool | None = None
+    execution_latency_warn_ms: int | None = Field(default=None, ge=1, le=60_000)
+    dynamic_minimum_sizing: bool | None = None
     balance_cache_seconds: float | None = Field(default=None, ge=0, le=300)
     execution_strategy: ExecutionStrategy | None = None
     settlement_reconciliation_enabled: bool | None = None
@@ -288,6 +294,7 @@ class BotController:
         summary["pairsScanned"] = len(pairs)
         summary["totalPairs"] = len(all_pairs)
         summary["targeted"] = targeted
+        summary["marketSequence"] = int((market_change or {}).get("sequence") or market_stream.status().get("sequence") or 0)
         summary["openPositions"] = len(all_open_positions)
         if targeted:
             summary["changedPolymarketMarkets"] = len(market_change.get("polyIds", []) if market_change else [])
@@ -369,6 +376,11 @@ class BotController:
         current_capital = sum(float(p.get("totalCapital") or 0) for p in capital_positions)
         open_count = len(open_slot_positions)
 
+        pairs = sorted(
+            pairs,
+            key=lambda pair: self._candidate_net_edge(settings, pair, poly_by_id, kalshi_by_id),
+            reverse=True,
+        )
         for pair in pairs:
             pair_id = pair["id"]
             cooldown = self._open_pair_cooldown(pair_id)
@@ -426,21 +438,20 @@ class BotController:
                 continue
             min_poly_contracts = int(min_poly_market_buy_contracts(Decimal(str(trade["polyAsk"]))))
             if contracts < min_poly_contracts:
-                self._reject(
-                    summary,
-                    pair_id,
-                    "size_below_polymarket_minimum",
-                    (
-                        "Fixed trade size is below the Polymarket $1 market-buy minimum "
-                        f"({contracts} contracts, needs {min_poly_contracts})"
-                    ),
-                    {
-                        "contracts": contracts,
-                        "minContracts": min_poly_contracts,
-                        "polyAsk": trade["polyAsk"],
-                    },
-                )
-                continue
+                if settings.get("dynamic_minimum_sizing", True):
+                    contracts = min_poly_contracts
+                else:
+                    self._reject(
+                        summary,
+                        pair_id,
+                        "size_below_polymarket_minimum",
+                        (
+                            "Fixed trade size is below the Polymarket $1 market-buy minimum "
+                            f"({contracts} contracts, needs {min_poly_contracts})"
+                        ),
+                        {"contracts": contracts, "minContracts": min_poly_contracts, "polyAsk": trade["polyAsk"]},
+                    )
+                    continue
 
             depth_info = await self._depth_ok(settings, pair, trade, summary)
             if not depth_info:
@@ -459,6 +470,9 @@ class BotController:
             if not sized_trade:
                 self._reject(summary, pair_id, "sizing_failed", "Could not calculate whole-contract trade")
                 continue
+            if current_capital + float(sized_trade["totalCost"]) > float(settings["max_total_capital"]):
+                self._reject(summary, pair_id, "max_total_capital", "Dynamically sized trade exceeds maximum deployed capital")
+                continue
             if balances and not self._balances_cover(balances, sized_trade):
                 self._reject(summary, pair_id, "insufficient_balance", "Available balances cannot cover both legs")
                 continue
@@ -472,6 +486,13 @@ class BotController:
                 "grossEdgePct": sized_trade["grossEdge"] * 100,
                 "contracts": contracts,
                 "depthMode": depth_info["mode"],
+                "polyAsk": sized_trade["polyAsk"],
+                "kalshiAsk": sized_trade["kalshiAsk"],
+                "polyUpdatedAt": poly.get("live_updated_at"),
+                "kalshiUpdatedAt": kalshi.get("live_updated_at"),
+                "polySource": poly.get("live_source"),
+                "kalshiSource": kalshi.get("live_source"),
+                "marketSequence": summary.get("marketSequence"),
             }
             if depth_info["mode"] == "partial":
                 eligible["partialDepthContracts"] = depth_info["bufferedContracts"]
@@ -480,6 +501,18 @@ class BotController:
 
             if not allow_execute:
                 continue
+
+            scan_sequence = int(summary.get("marketSequence") or 0)
+            current_sequence = int(market_stream.status().get("sequence") or 0)
+            if scan_sequence and current_sequence > scan_sequence:
+                self._reject(
+                    summary,
+                    pair_id,
+                    "candidate_obsolete",
+                    "A newer order-book sequence arrived before submission; rescheduling from the latest books",
+                    {"candidateSequence": scan_sequence, "currentSequence": current_sequence},
+                )
+                break
 
             try:
                 position = await self._open_position(settings, pair, poly, kalshi, sized_trade)
@@ -508,6 +541,29 @@ class BotController:
                     self._record_recoverable_open_miss(summary, pair_id, exc)
                     continue
                 await self._record_error(settings, summary, "trade_open_failed", str(exc), {"pairId": pair_id})
+
+    @staticmethod
+    def _candidate_net_edge(
+        settings: dict[str, Any],
+        pair: dict[str, Any],
+        poly_by_id: dict[str, dict[str, Any]],
+        kalshi_by_id: dict[str, dict[str, Any]],
+    ) -> float:
+        poly = poly_by_id.get(pair.get("polyId"))
+        kalshi = kalshi_by_id.get(pair.get("kalshiId"))
+        if not poly or not kalshi:
+            return float("-inf")
+        trade = calc_trade(
+            poly,
+            kalshi,
+            float(settings["fixed_trade_dollars"]),
+            float(settings["poly_fee"]),
+            float(settings["kalshi_fee"]),
+            pair.get("yesMapping"),
+        )
+        if not trade or trade.get("netEdge") is None:
+            return float("-inf")
+        return float(trade["netEdge"])
 
     async def _evaluate_recoveries(
         self,
@@ -767,6 +823,15 @@ class BotController:
             for position in open_live
             if position.get("recoveryState") in {"one_sided", "recovery_stopped", "terminal_one_sided"}
         ]
+        pending_orders = (
+            store.list_pending_execution_orders("polymarket")
+            if hasattr(store, "list_pending_execution_orders")
+            else []
+        )
+        if pending_orders:
+            pending_message = f"{len(pending_orders)} unresolved Polymarket order(s) require reconciliation"
+            warnings.append(pending_message)
+            mode_blockers.append(pending_message)
         if one_sided:
             one_sided_message = (
                 f"{len(one_sided)} one-sided live position(s) require recovery, settlement, or manual intervention"
@@ -927,6 +992,15 @@ class BotController:
             except OneSidedOpenError as exc:
                 position = self._record_one_sided_position(settings, pair, poly, kalshi, trade, exc)
                 return position
+            except PendingPolymarketOrderError as exc:
+                store.log(
+                    "error", "polymarket_order_pending",
+                    f"Polymarket order remains unresolved for {pair['polyTitle']} / {pair['kalshiTitle']}",
+                    {"intentId": exc.intent_id, "orderId": exc.order_id, "marketId": exc.market_id},
+                )
+                # Keep the durable pair claim. Releasing it would permit a
+                # duplicate order while the first can still materialize.
+                raise
             except Exception:
                 store.release_live_pair_claim(pair["polyId"], pair["kalshiId"], claim_owner)
                 raise
@@ -1158,6 +1232,8 @@ class BotController:
                         max_total_cost=Decimal(str(attempt_trade["totalCost"])),
                         first_venue="auto",
                         market_data_max_age_ms=int(settings.get("market_data_max_age_ms") or 1000),
+                        max_book_skew_ms=int(settings.get("execution_max_book_skew_ms", 250)),
+                        exact_book_fallback=bool(settings.get("execution_exact_book_fallback", True)),
                         execution_strategy=settings.get("execution_strategy", "sequential"),
                         max_leg_slippage=Decimal(str(settings.get("max_leg_slippage") or 0.01)),
                         liquidity_buffer=BOT_OPEN_LIQUIDITY_BUFFER,
@@ -1256,9 +1332,14 @@ class BotController:
             follow_up_status = "partial_remaining"
         open_latency = self._summarize_open_latency(chunk_meta)
         if open_latency:
+            latency_level = (
+                "warning"
+                if float(open_latency.get("totalMs") or 0) > float(settings.get("execution_latency_warn_ms") or 400)
+                else "info"
+            )
             store.log(
-                "info",
-                "trade_open_latency",
+                latency_level,
+                "trade_open_latency_budget_exceeded" if latency_level == "warning" else "trade_open_latency",
                 (
                     f"Live open latency: {open_latency['totalMs']:.1f} ms total "
                     f"(poly {open_latency['polyOrderMs']:.1f} ms, kalshi {open_latency['kalshiOrderMs']:.1f} ms)"
@@ -1292,7 +1373,7 @@ class BotController:
             return round(sum(values), 3)
 
         last = timings[-1]
-        return {
+        summary = {
             "chunks": len(timings),
             "totalMs": total("totalMs"),
             "freshMarketFetchMs": total("freshMarketFetchMs"),
@@ -1308,6 +1389,10 @@ class BotController:
             "executionStrategy": str(last.get("executionStrategy") or ""),
             "firstVenue": str(last.get("firstVenue") or ""),
         }
+        snapshot = last.get("executionSnapshot")
+        if isinstance(snapshot, dict):
+            summary["executionSnapshot"] = snapshot
+        return summary
 
     async def _fresh_open_markets(self, pair: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
         poly_markets, kalshi_markets = await market_stream.get_pair_markets(
@@ -2108,13 +2193,15 @@ class BotController:
                 "fok",
                 "liquidity vanished",
                 "ask moved",
+                "latency budget",
+                "execution snapshot",
                 "below the polymarket minimum",
             )
         )
 
     @staticmethod
     def _is_recoverable_close_miss(exc: Exception) -> bool:
-        if isinstance(exc, LiquidityMiss):
+        if isinstance(exc, (LiquidityMiss, ExecutionSnapshotMiss)):
             return True
         message = str(exc).lower()
         if any(marker in message for marker in ("after polymarket close fill", "after kalshi close fill", "concurrent close failed")):
@@ -2202,6 +2289,17 @@ class BotController:
                 "closedCount": summary["closedCount"],
                 "rejectedCount": summary["rejectedCount"],
                 "errorCount": summary["errorCount"],
+                "marketSequence": summary.get("marketSequence"),
+                "eligible": summary.get("eligible", [])[:10],
+                "executionRejections": [
+                    rejection
+                    for rejection in summary.get("rejections", [])
+                    if rejection.get("code") in {
+                        "candidate_obsolete",
+                        "execution_liquidity_miss",
+                        "size_below_polymarket_minimum",
+                    }
+                ][:10],
             },
         )
 

@@ -216,6 +216,31 @@ export function BotPanel() {
               <Toggle label="Event driven" checked={draft.event_driven} onChange={(v) => update("event_driven", v)} />
               <NumberField label="Debounce ms" value={draft.event_debounce_ms} step={50} onChange={(v) => update("event_debounce_ms", Math.floor(v))} />
               <NumberField label="Data max age ms" value={draft.market_data_max_age_ms} step={100} onChange={(v) => update("market_data_max_age_ms", Math.floor(v))} />
+              <NumberField
+                label="Max book skew ms"
+                value={draft.execution_max_book_skew_ms}
+                step={25}
+                onChange={(v) => update("execution_max_book_skew_ms", Math.max(0, Math.floor(v)))}
+                tooltip="Maximum timestamp difference between the two venue books accepted for live submission."
+              />
+              <Toggle
+                label="Exact-book fallback"
+                checked={draft.execution_exact_book_fallback}
+                onChange={(v) => update("execution_exact_book_fallback", v)}
+                tooltip="Refresh only the exact Polymarket and Kalshi books over persistent connections when streamed books exceed the latency budget."
+              />
+              <NumberField
+                label="Latency warning ms"
+                value={draft.execution_latency_warn_ms}
+                step={50}
+                onChange={(v) => update("execution_latency_warn_ms", Math.max(1, Math.floor(v)))}
+              />
+              <Toggle
+                label="Dynamic minimum size"
+                checked={draft.dynamic_minimum_sizing}
+                onChange={(v) => update("dynamic_minimum_sizing", v)}
+                tooltip="Round low-priced entries up to Polymarket's $1 market-buy minimum, subject to capital and balance limits."
+              />
               <NumberField label="Balance cache s" value={draft.balance_cache_seconds} step={1} onChange={(v) => update("balance_cache_seconds", v)} />
               <Toggle
                 label="Concurrent FOK"
@@ -375,6 +400,9 @@ function LiveConfirmModal({
             <ConfirmMetric label="Scan interval" value={`${settings.scan_interval_seconds}s`} />
             <ConfirmMetric label="Decision trigger" value={settings.event_driven ? "WebSocket" : "Scheduled"} />
             <ConfirmMetric label="Execution" value={settings.execution_strategy === "concurrent_fok" ? "Concurrent FOK" : "Sequential"} />
+            <ConfirmMetric label="Max book skew" value={`${settings.execution_max_book_skew_ms} ms`} />
+            <ConfirmMetric label="Exact refresh" value={settings.execution_exact_book_fallback ? "Enabled" : "Disabled"} />
+            <ConfirmMetric label="Dynamic minimum" value={settings.dynamic_minimum_sizing ? "Enabled" : "Disabled"} />
             <ConfirmMetric label="Open rules" value={settings.open_enabled ? "Enabled" : "Disabled"} />
             <ConfirmMetric label="Close rules" value={settings.close_enabled ? "Enabled" : "Disabled"} />
           </div>

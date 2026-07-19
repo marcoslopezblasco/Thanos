@@ -9,15 +9,164 @@ import trading
 from arb_math import calc_trade, calc_trade_for_contracts, poly_fee_per_contract
 from bot_engine import BotController
 from trading import (
+    CloseTradeRequest,
     LiquidityMiss,
     OpenTradeRequest,
     PreTradePriceMoveError,
     PolymarketTradingRestricted,
+    PendingPolymarketOrderError,
     _apply_edge_aware_open_caps,
     _can_retry_open_after_liquidity_rejection,
     _execute_open_trade_sync,
     _kalshi_exception_from_response,
 )
+
+
+class _AcceptedPolyOrder:
+    ok = True
+    order_id = "poly-order-1"
+    status = "delayed"
+    making_amount = "3000000"
+    taking_amount = "10000000"
+    trade_ids = ()
+    transactions_hashes = ()
+
+    def model_dump(self, mode="json"):
+        return {"orderID": self.order_id, "status": self.status}
+
+
+class _ResolvedPolyOrder:
+    def __init__(self, matched="10", status="ORDER_STATUS_MATCHED"):
+        self.size_matched = Decimal(matched)
+        self.status = status
+
+
+def test_delayed_poly_order_resolves_by_order_id_without_balance_wait(monkeypatch):
+    updates = []
+
+    class FakeStore:
+        def update_execution_order(self, intent_id, **updates_value):
+            updates.append((intent_id, updates_value))
+
+    class FakeClient:
+        def get_order(self, *, order_id):
+            assert order_id == "poly-order-1"
+            return _ResolvedPolyOrder()
+
+    monkeypatch.setattr(trading, "store", FakeStore())
+    response = trading._poly_sdk_order_response(
+        _AcceptedPolyOrder(), filled_shares=Decimal("10"), price=Decimal("0.30"), action="buy"
+    )
+
+    resolved = trading._resolve_poly_order(
+        FakeClient(), response, "intent-1", "market-1", Decimal("10")
+    )
+
+    assert resolved["status"] == "matched"
+    assert resolved["resolved_from"] == "order_status"
+    assert updates[-1][1]["state"] == "matched"
+
+
+def test_unresolved_poly_order_stays_pending_and_is_not_a_liquidity_miss(monkeypatch):
+    states = []
+
+    class FakeStore:
+        def update_execution_order(self, _intent_id, **updates_value):
+            states.append(updates_value["state"])
+
+    class FakeClient:
+        def get_order(self, *, order_id):
+            raise RuntimeError("index not ready")
+
+    monkeypatch.setattr(trading, "store", FakeStore())
+    monkeypatch.setenv("POLYMARKET_DELAYED_ORDER_TIMEOUT_SECONDS", "0")
+    response = trading._poly_sdk_order_response(
+        _AcceptedPolyOrder(), filled_shares=Decimal("10"), price=Decimal("0.30"), action="buy"
+    )
+
+    with pytest.raises(PendingPolymarketOrderError, match="retry and unwind are locked"):
+        trading._resolve_poly_order(FakeClient(), response, "intent-1", "market-1", Decimal("10"))
+
+    assert states[-1] == "pending"
+
+
+def test_execution_health_blocks_on_unresolved_polymarket_order(monkeypatch):
+    class FakeStore:
+        def list_positions(self, status=None):
+            return []
+
+        def list_pending_execution_orders(self, venue=None):
+            return [{"intentId": "intent-1", "state": "pending"}]
+
+        def get_state(self, key, default=None):
+            return {"passedAt": "2026-07-19T00:00:00+00:00"} if key == "live_execution_smoke" else default
+
+        def list_logs(self, limit=300):
+            return []
+
+    monkeypatch.setattr(bot_engine, "store", FakeStore())
+    monkeypatch.setattr(bot_engine, "polymarket_open_blocker", lambda: None)
+
+    health = BotController()._execution_health({"require_execution_smoke_test": True})
+
+    assert health["canOpenLiveTrades"] is False
+    assert health["modeBlockers"] == ["1 unresolved Polymarket order(s) require reconciliation"]
+
+
+def test_duplicate_poly_submission_is_blocked_while_original_is_pending(monkeypatch):
+    class FakeStore:
+        def list_pending_execution_orders(self, venue=None):
+            return [{
+                "intentId": "intent-1", "orderId": "order-1", "marketId": "market-1",
+                "tokenId": "token-1", "state": "delayed",
+            }]
+
+    monkeypatch.setattr(trading, "store", FakeStore())
+
+    with pytest.raises(PendingPolymarketOrderError, match="duplicate submission blocked"):
+        trading._assert_no_pending_poly_order("token-1")
+
+
+def _close_req(**updates):
+    base = {
+        "poly_id": "poly",
+        "kalshi_id": "kalshi",
+        "poly_action": "NO",
+        "kalshi_action": "YES",
+        "contracts": Decimal("6"),
+        "min_poly_price": Decimal("0.70"),
+        "min_kalshi_price": Decimal("0.20"),
+        "min_total_proceeds": Decimal("5.40"),
+        "execution_strategy": "concurrent_fok",
+    }
+    base.update(updates)
+    return CloseTradeRequest(**base)
+
+
+def test_close_preflight_blocks_phantom_poly_inventory(monkeypatch):
+    monkeypatch.setattr(trading, "_poly_token_balance", lambda *_args: Decimal("0"))
+    monkeypatch.setattr(trading, "_kalshi_position_contracts", lambda *_args: Decimal("6"))
+    with pytest.raises(RuntimeError, match="Polymarket inventory 0"):
+        trading._verify_close_inventory(_close_req(), Decimal("6"))
+
+
+def test_kalshi_close_uses_inventory_verified_fallback(monkeypatch):
+    monkeypatch.setattr(
+        trading,
+        "_place_kalshi_sell",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("invalid_order")),
+    )
+    monkeypatch.setattr(trading, "_kalshi_position_contracts", lambda *_args: Decimal("6"))
+    monkeypatch.setattr(
+        trading,
+        "_place_kalshi_offset",
+        lambda *_args, **_kwargs: {"fill_count": "6.00", "order_id": "close-order"},
+    )
+    result = trading._place_kalshi_sell_with_verified_fallback(
+        "kalshi", "YES", Decimal("6"), Decimal("0.20")
+    )
+    assert result["fallback"] == "verified_exact_opposite_fok"
+    assert result["verifiedExposureBefore"] == "6"
 
 
 def _open_req(**updates):
@@ -49,9 +198,9 @@ def test_edge_aware_caps_adjust_when_fresh_edge_survives():
         {"no_ask": 0.62},
     )
 
-    assert adjusted.max_poly_price == Decimal("0.31")
+    assert adjusted.max_poly_price == Decimal("0.320")
     assert adjusted.max_kalshi_price == Decimal("0.62")
-    assert adjusted.max_total_cost == Decimal("9.300000")
+    assert adjusted.max_total_cost == Decimal("9.400000")
     assert guard is not None
     assert guard["reason"] == "edge_aware_cap_adjustment"
 
@@ -65,7 +214,7 @@ def test_edge_aware_caps_use_polymarket_fee_schedule_over_flat_fallback():
         {"no_ask": 0.62},
     )
 
-    assert adjusted.max_poly_price == Decimal("0.31")
+    assert adjusted.max_poly_price == Decimal("0.320")
     assert guard is not None
     assert guard["polyFeeSource"] == "clob_fd"
 

@@ -62,6 +62,10 @@ DEFAULT_BOT_SETTINGS: dict[str, Any] = {
     "max_consecutive_failures": 3,
     "stop_on_api_error": True,
     "market_data_max_age_ms": 1000,
+    "execution_max_book_skew_ms": 250,
+    "execution_exact_book_fallback": True,
+    "execution_latency_warn_ms": 400,
+    "dynamic_minimum_sizing": True,
     "balance_cache_seconds": 5,
     "execution_strategy": "sequential",
     "settlement_reconciliation_enabled": _env_bool("SETTLEMENT_RECONCILIATION_ENABLED", True),
@@ -126,6 +130,26 @@ class Store:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS execution_orders (
+                    intent_id TEXT PRIMARY KEY,
+                    venue TEXT NOT NULL,
+                    market_id TEXT NOT NULL,
+                    token_id TEXT NOT NULL DEFAULT '',
+                    side TEXT NOT NULL,
+                    order_type TEXT NOT NULL,
+                    requested_size TEXT NOT NULL,
+                    limit_price TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    order_id TEXT NOT NULL DEFAULT '',
+                    matched_size TEXT NOT NULL DEFAULT '0',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    details_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_execution_orders_state
+                ON execution_orders(venue, state, updated_at);
+
                 CREATE TABLE IF NOT EXISTS bot_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at TEXT NOT NULL,
@@ -171,6 +195,26 @@ class Store:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_pnl_ledger_ref
                 ON pnl_ledger(ref_id)
                 WHERE ref_id IS NOT NULL AND ref_id != '';
+
+                CREATE TABLE IF NOT EXISTS market_catalog (
+                    venue TEXT NOT NULL,
+                    market_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    crawl_id TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    title TEXT NOT NULL DEFAULT '',
+                    event_title TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    end_date TEXT NOT NULL DEFAULT '',
+                    volume REAL NOT NULL DEFAULT 0,
+                    liquidity REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (venue, market_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_market_catalog_active
+                ON market_catalog(venue, active, last_seen_at);
                 """
             )
             columns = {
@@ -181,8 +225,90 @@ class Store:
                 self._conn.execute(
                     "ALTER TABLE whitelisted_pairs ADD COLUMN yes_mapping TEXT NOT NULL DEFAULT 'kalshi_yes'"
                 )
+            catalog_columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(market_catalog)").fetchall()
+            }
+            for name, definition in (
+                ("title", "TEXT NOT NULL DEFAULT ''"),
+                ("event_title", "TEXT NOT NULL DEFAULT ''"),
+                ("category", "TEXT NOT NULL DEFAULT ''"),
+                ("end_date", "TEXT NOT NULL DEFAULT ''"),
+                ("volume", "REAL NOT NULL DEFAULT 0"),
+                ("liquidity", "REAL NOT NULL DEFAULT 0"),
+            ):
+                if name not in catalog_columns:
+                    self._conn.execute(f"ALTER TABLE market_catalog ADD COLUMN {name} {definition}")
             self._backfill_whitelist_yes_mapping()
             self._conn.commit()
+
+    def upsert_market_catalog(self, venue: str, markets: list[dict[str, Any]], crawl_id: str) -> int:
+        now = utc_now()
+        rows = []
+        for market in markets:
+            market_id = str(market.get("id") or "")
+            if market_id:
+                rows.append((
+                    venue, market_id, json.dumps(market), now, now, crawl_id,
+                    str(market.get("title") or ""), str(market.get("event_title") or ""),
+                    str(market.get("category") or ""), str(market.get("end_date") or ""),
+                    float(market.get("volume") or 0), float(market.get("liquidity") or 0),
+                ))
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO market_catalog
+                    (venue, market_id, payload_json, first_seen_at, last_seen_at, crawl_id, active,
+                     title, event_title, category, end_date, volume, liquidity)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(venue, market_id) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    last_seen_at = excluded.last_seen_at,
+                    crawl_id = excluded.crawl_id,
+                    active = 1,
+                    title = excluded.title,
+                    event_title = excluded.event_title,
+                    category = excluded.category,
+                    end_date = excluded.end_date,
+                    volume = excluded.volume,
+                    liquidity = excluded.liquidity
+                """,
+                rows,
+            )
+            self._conn.commit()
+        return len(rows)
+
+    def finish_market_catalog_crawl(self, venue: str, crawl_id: str) -> None:
+        """Tombstone markets absent from a successfully completed exhaustive crawl."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE market_catalog SET active = 0 WHERE venue = ? AND crawl_id != ?",
+                (venue, crawl_id),
+            )
+            self._conn.commit()
+
+    def list_market_catalog(self, venue: str, *, active_only: bool = True, limit: int = 5000) -> list[dict[str, Any]]:
+        query = "SELECT payload_json FROM market_catalog WHERE venue = ?"
+        if active_only:
+            query += " AND active = 1"
+        query += " ORDER BY volume DESC LIMIT ?"
+        with self._lock:
+            rows = self._conn.execute(query, (venue, max(1, limit))).fetchall()
+        markets = []
+        for row in rows:
+            try:
+                markets.append(json.loads(row["payload_json"]))
+            except json.JSONDecodeError:
+                continue
+        return markets
+
+    def market_catalog_count(self, venue: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS count FROM market_catalog WHERE venue = ? AND active = 1",
+                (venue,),
+            ).fetchone()
+        return int(row["count"] if row else 0)
 
     def _backfill_whitelist_yes_mapping(self) -> None:
         rows = self._conn.execute("SELECT pair_key, review_json FROM ai_pair_reviews").fetchall()
@@ -563,6 +689,70 @@ class Store:
                 self._conn.rollback()
                 raise
 
+    def create_execution_order(self, order: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now()
+        payload = dict(order)
+        intent_id = str(payload.get("intentId") or payload.get("intent_id") or os.urandom(16).hex())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO execution_orders
+                    (intent_id, venue, market_id, token_id, side, order_type,
+                     requested_size, limit_price, state, order_id, matched_size,
+                     created_at, updated_at, details_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    intent_id, str(payload.get("venue") or ""), str(payload.get("marketId") or ""),
+                    str(payload.get("tokenId") or ""), str(payload.get("side") or ""),
+                    str(payload.get("orderType") or ""), str(payload.get("requestedSize") or "0"),
+                    str(payload.get("limitPrice") or "0"), str(payload.get("state") or "created"),
+                    str(payload.get("orderId") or ""), str(payload.get("matchedSize") or "0"),
+                    now, now, json.dumps(payload.get("details") or {}),
+                ),
+            )
+            self._conn.commit()
+        return self.get_execution_order(intent_id) or {}
+
+    def update_execution_order(self, intent_id: str, **updates: Any) -> dict[str, Any] | None:
+        current = self.get_execution_order(intent_id)
+        if not current:
+            return None
+        merged_details = {**(current.get("details") or {}), **(updates.pop("details", {}) or {})}
+        values = {
+            "state": updates.get("state", current["state"]),
+            "order_id": updates.get("order_id", updates.get("orderId", current["orderId"])),
+            "matched_size": str(updates.get("matched_size", updates.get("matchedSize", current["matchedSize"]))),
+        }
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE execution_orders SET state = ?, order_id = ?, matched_size = ?,
+                    updated_at = ?, details_json = ? WHERE intent_id = ?
+                """,
+                (values["state"], values["order_id"], values["matched_size"], utc_now(), json.dumps(merged_details), intent_id),
+            )
+            self._conn.commit()
+        return self.get_execution_order(intent_id)
+
+    def get_execution_order(self, intent_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM execution_orders WHERE intent_id = ?", (intent_id,)).fetchone()
+        return self._execution_order_from_row(row) if row else None
+
+    def list_pending_execution_orders(self, venue: str | None = None) -> list[dict[str, Any]]:
+        terminal = ("matched", "cancelled", "rejected", "failed")
+        placeholders = ",".join("?" for _ in terminal)
+        query = f"SELECT * FROM execution_orders WHERE state NOT IN ({placeholders})"
+        params: list[Any] = list(terminal)
+        if venue:
+            query += " AND venue = ?"
+            params.append(venue)
+        query += " ORDER BY created_at"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._execution_order_from_row(row) for row in rows]
+
     def release_live_pair_claim(self, poly_id: str, kalshi_id: str, owner_id: str | None = None) -> None:
         pair_key = self._live_pair_key(poly_id, kalshi_id)
         with self._lock:
@@ -836,6 +1026,22 @@ class Store:
             "conditionId": row["condition_id"],
             "refId": row["ref_id"],
             "data": data,
+        }
+
+    @staticmethod
+    def _execution_order_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            details = json.loads(row["details_json"])
+        except json.JSONDecodeError:
+            details = {}
+        return {
+            "intentId": row["intent_id"], "venue": row["venue"],
+            "marketId": row["market_id"], "tokenId": row["token_id"],
+            "side": row["side"], "orderType": row["order_type"],
+            "requestedSize": row["requested_size"], "limitPrice": row["limit_price"],
+            "state": row["state"], "orderId": row["order_id"],
+            "matchedSize": row["matched_size"], "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"], "details": details,
         }
 
 

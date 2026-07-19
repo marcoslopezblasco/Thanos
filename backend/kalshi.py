@@ -5,6 +5,7 @@ import time
 import asyncio
 import httpx
 from datetime import datetime, timezone
+from typing import Any
 
 PROJECT_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 BASE_URL = os.getenv("KALSHI_BASE_URL_OVERRIDE", "").strip() or "https://api.elections.kalshi.com/trade-api/v2"
@@ -142,7 +143,9 @@ def _build_auth_headers(method: str, path: str) -> dict:
 def _normalize_market(raw: dict, event_title: str = "", event_category: str = "") -> dict:
     ticker = raw.get("ticker", "")
     url = f"https://kalshi.com/markets/{ticker}" if ticker else ""
-    title = raw.get("title") or raw.get("yes_sub_title") or raw.get("subtitle", "Unknown")
+    candidate_title = raw.get("yes_sub_title") or raw.get("subtitle")
+    parent_title = event_title or raw.get("title") or raw.get("event_ticker", "")
+    title = _combined_market_title(parent_title, candidate_title) or "Unknown"
     yes_bid = _parse_float(raw.get("yes_bid_dollars", 0))
     yes_ask = _parse_float(raw.get("yes_ask_dollars", 0))
     no_bid = _parse_float(raw.get("no_bid_dollars", 0))
@@ -177,8 +180,25 @@ def _normalize_market(raw: dict, event_title: str = "", event_category: str = ""
         "condition_id": ticker,
         "rules": rules,
         "event_title": event_title or raw.get("event_ticker", ""),
+        "subtitle": candidate_title or "",
+        "event_ticker": raw.get("event_ticker", ""),
+        "series_ticker": raw.get("series_ticker", ""),
         "outcomes": ["Yes", "No"],
     }
+
+
+def _combined_market_title(parent_title: str | None, candidate_title: str | None) -> str:
+    parent = str(parent_title or "").strip()
+    candidate = str(candidate_title or "").strip()
+    if not parent:
+        return candidate
+    if not candidate:
+        return parent
+    parent_folded = " ".join(parent.casefold().split())
+    candidate_folded = " ".join(candidate.casefold().split())
+    if candidate_folded in parent_folded:
+        return parent
+    return f"{parent} — {candidate}"
 
 
 def _parse_float(value) -> float:
@@ -510,6 +530,81 @@ async def fetch_all_markets(
             markets.append(market)
 
     return sorted(markets, key=lambda m: m["volume"], reverse=True)
+
+
+async def fetch_market_catalog(max_pages: int = 10_000) -> tuple[list[dict], bool, int]:
+    """Crawl every open Kalshi market by cursor; return markets, complete, pages used."""
+    raw_by_ticker: dict[str, dict] = {}
+    cursor = None
+    pages_used = 0
+    event_metadata: dict[str, dict] = {}
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        auth_headers = _build_auth_headers("GET", "/trade-api/v2/markets")
+        for _ in range(max_pages):
+            params: dict[str, Any] = {
+                "limit": MARKET_PAGE_LIMIT,
+                "status": "open",
+                # MVE contracts are hundreds of thousands of generated parlays,
+                # not single binary markets that can map safely to Polymarket.
+                "mve_filter": "exclude",
+            }
+            if cursor:
+                params["cursor"] = cursor
+            data = await _get_json(client, MARKETS_ENDPOINT, params, auth_headers)
+            pages_used += 1
+            for raw in data.get("markets", []):
+                ticker = str(raw.get("ticker") or "")
+                if ticker and _open_status(raw):
+                    raw_by_ticker[ticker] = raw
+            cursor = data.get("cursor")
+            if not cursor:
+                break
+
+        complete = not bool(cursor)
+        event_tickers = sorted({str(raw.get("event_ticker") or "") for raw in raw_by_ticker.values()} - {""})
+        if event_tickers:
+            event_metadata = await _fetch_event_metadata(client, event_tickers)
+
+    markets = [
+        _normalize_market(
+            raw,
+            event_title=event_metadata.get(str(raw.get("event_ticker") or ""), {}).get("title", ""),
+            event_category=event_metadata.get(str(raw.get("event_ticker") or ""), {}).get("category", ""),
+        )
+        for raw in raw_by_ticker.values()
+    ]
+    return sorted(markets, key=lambda market: market["volume"], reverse=True), complete, pages_used
+
+
+async def iter_market_catalog_pages(max_pages: int = 10_000):
+    """Yield normalized open-market pages so exhaustive crawls use bounded memory."""
+    cursor = None
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        auth_headers = _build_auth_headers("GET", "/trade-api/v2/markets")
+        for page_number in range(1, max_pages + 1):
+            params: dict[str, Any] = {
+                "limit": MARKET_PAGE_LIMIT,
+                "status": "open",
+                "mve_filter": "exclude",
+            }
+            if cursor:
+                params["cursor"] = cursor
+            data = await _get_json(client, MARKETS_ENDPOINT, params, auth_headers)
+            raw_markets = [raw for raw in data.get("markets", []) if _open_status(raw)]
+            event_tickers = sorted({str(raw.get("event_ticker") or "") for raw in raw_markets} - {""})
+            metadata = await _fetch_event_metadata(client, event_tickers) if event_tickers else {}
+            markets = [
+                _normalize_market(
+                    raw,
+                    event_title=metadata.get(str(raw.get("event_ticker") or ""), {}).get("title", ""),
+                    event_category=metadata.get(str(raw.get("event_ticker") or ""), {}).get("category", ""),
+                )
+                for raw in raw_markets
+            ]
+            cursor = data.get("cursor")
+            yield markets, page_number, not bool(cursor)
+            if not cursor:
+                return
 
 
 async def fetch_balance() -> dict:

@@ -327,11 +327,11 @@ Tests presentes:
 - `test_settlement_reconciler.py`: inferencia de settlement y cierre one-sided.
 - `scripts/live_trade_smoke.py`: preflight y operaciones explícitas Poly/Kalshi, incluidas comprobaciones y flatten. Algunas acciones son reales y deben invocarse de forma consciente.
 
-Resultado de esta auditoría:
+Resultado de la verificación de la ruta de baja latencia:
 
-- Todos los archivos Python fueron parseados correctamente con `ast`.
-- `compileall` no pudo escribir pycache por restricciones del sandbox del host; no fue un error sintáctico del proyecto.
-- `pytest` no está instalado en el intérprete disponible y tampoco aparece en `requirements.txt`, por lo que la suite no pudo ejecutarse aquí.
+- `python3 -m compileall` completó correctamente.
+- La suite backend completó con 35 tests aprobados.
+- El build frontend debe ejecutarse en el entorno de despliegue o CI con Node/npm; el host de esta verificación no tenía `npm` disponible.
 
 Dependencias declaradas insuficientes: el código importa directamente `requests`, `eth_utils` y los tests requieren `pytest`, pero no constan en `backend/requirements.txt`. `py-builder-relayer-client` puede traer alguna transitivamente, pero no conviene depender de ello. Deben fijarse versiones y separar requirements runtime/dev.
 
@@ -354,3 +354,33 @@ Prioridad media:
 5. Documentar formalmente semántica de modo `test` y retirar variables legacy.
 
 Antes de cualquier optimización, preservar estas invariantes: ninguna apertura duplicada por par; ninguna segunda pierna fuera de límites; todo fill unilateral debe persistirse; ledger idempotente; bot off ante breaker; y nunca inferir settlement sin señal terminal suficiente.
+## Latency-sensitive execution path
+
+Live entries use one synchronized execution snapshot from `MarketStream`.
+WebSocket books are accepted only when both venue ages and their timestamp skew
+fit the configured budgets. Otherwise the worker refreshes the exact two
+Polymarket token books and exact Kalshi order book concurrently over a persistent
+HTTP client. The broad market-list APIs are never called from the open hot path.
+
+Relevant bot settings:
+
+- `market_data_max_age_ms`: maximum age of either execution book.
+- `execution_max_book_skew_ms`: maximum timestamp skew between venue books.
+- `execution_exact_book_fallback`: enable exact concurrent book refresh.
+- `execution_latency_warn_ms`: emit a warning event above this open latency.
+- `dynamic_minimum_sizing`: round up to Polymarket's $1 minimum when capital and
+  balances permit.
+
+Candidates are ordered by fee-adjusted net edge. A candidate is discarded when
+a newer market sequence arrives before submission. Successful opens log their
+snapshot ages, skew, refresh mode, validation time, and per-venue order latency;
+recoverable misses retain the same timing data.
+
+Run the read-only exact-request benchmark from the primary VM:
+
+```bash
+python3 scripts/benchmark_execution_reads.py POLY_MARKET_ID KALSHI_TICKER --runs 20
+```
+
+The primary should use a dedicated-vCPU VM. The shared-core `e2-micro` profile is
+appropriate for standby or dashboard use, not the live execution worker.
