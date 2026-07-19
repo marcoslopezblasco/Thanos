@@ -13,6 +13,7 @@ POLY_MARKET_ID = "561975"
 KALSHI_TICKER = "KXPRESNOMR-28-MR"
 MAX_SPEND_PER_PLATFORM = Decimal("2.00")
 MAX_TOTAL_LOSS = Decimal("0.20")
+POLY_MIN_MARKET_BUY_DOLLARS = Decimal("1.00")
 NO_FILL_BUY_MAX_SPEND = MAX_SPEND_PER_PLATFORM
 NO_FILL_BUY_PRICE = Decimal("0.001")
 NO_FILL_SELL_MIN_PRICE = Decimal("0.999")
@@ -60,15 +61,16 @@ def run_poly_preflight() -> dict[str, object]:
             abort("Polymarket YES order book is empty")
         best_ask = min(Decimal(str(level.price)) for level in asks)
         best_bid = max(Decimal(str(level.price)) for level in bids)
-        buy_amount = (best_ask * Decimal("1")).quantize(
+        contracts = (POLY_MIN_MARKET_BUY_DOLLARS / best_ask).to_integral_value(rounding=ROUND_UP)
+        buy_amount = (best_ask * contracts).quantize(
             Decimal("0.000001"), rounding=ROUND_UP
         )
-        worst_loss = buy_amount - best_bid
+        worst_loss = contracts * (best_ask - best_bid)
         print(f"POLY_PREFLIGHT question={question}")
         print(
             "POLY_PREFLIGHT "
             f"yes_token_len={len(yes_token)} bid={best_bid} ask={best_ask} "
-            f"buy_amount={buy_amount} worst_loss={worst_loss}"
+            f"contracts={contracts} buy_amount={buy_amount} worst_loss={worst_loss}"
         )
         print(
             "POLY_PREFLIGHT "
@@ -82,6 +84,7 @@ def run_poly_preflight() -> dict[str, object]:
         return {
             "client": client,
             "yes_token": yes_token,
+            "contracts": contracts,
             "buy_amount": buy_amount,
             "best_ask": best_ask,
             "best_bid": best_bid,
@@ -96,6 +99,7 @@ def run_poly_live() -> Decimal:
     wallet = os.getenv("POLYMARKET_FUNDER_ADDRESS") or None
     preflight = run_poly_preflight()
     yes_token = str(preflight["yes_token"])
+    contracts = Decimal(str(preflight["contracts"]))
     buy_amount = Decimal(str(preflight["buy_amount"]))
     best_ask = Decimal(str(preflight["best_ask"]))
     best_bid = Decimal(str(preflight["best_bid"]))
@@ -120,7 +124,7 @@ def run_poly_live() -> Decimal:
             signed_sell = client.create_market_order(
                 token_id=yes_token,
                 side="SELL",
-                shares="1",
+                shares=str(contracts),
                 min_price=str(best_bid),
                 order_type="FOK",
             )
@@ -130,7 +134,7 @@ def run_poly_live() -> Decimal:
         print(f"POLY_SELL ok={sell.ok} status={getattr(sell, 'status', '')}")
         if not sell.ok:
             abort(f"Polymarket sell rejected after buy: {sell.code} {sell.message}")
-        loss = buy_amount - best_bid
+        loss = contracts * (best_ask - best_bid)
         print(f"POLY_DONE estimated_loss={loss}")
         return loss
 
