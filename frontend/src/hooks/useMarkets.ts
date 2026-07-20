@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import type { Market, MarketFilters } from "../types";
 
 interface UseMarketsReturn {
@@ -9,6 +9,7 @@ interface UseMarketsReturn {
   warning: string | null;
   lastRefreshed: Date | null;
   fromCache: { poly: boolean; kalshi: boolean };
+  catalogStatus: CatalogStatus | null;
   refresh: (filters: MarketFilters, forceRefresh?: boolean) => Promise<void>;
 }
 
@@ -16,6 +17,21 @@ interface MarketsResponse {
   markets: Market[];
   from_cache: boolean;
   warning?: string;
+  catalog?: CatalogVenueStatus;
+}
+
+interface CatalogVenueStatus {
+  running?: boolean;
+  complete?: boolean;
+  pages?: number;
+  count?: number;
+  storedCount?: number;
+  finishedAt?: string;
+  error?: string | null;
+}
+
+interface CatalogStatus {
+  venues: { polymarket?: CatalogVenueStatus; kalshi?: CatalogVenueStatus };
 }
 
 type VenueResult =
@@ -66,20 +82,6 @@ async function fetchVenue(url: string, label: string): Promise<VenueResult> {
   }
 }
 
-async function waitForCatalogRefresh(timeoutMs = 120_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  await new Promise((resolve) => window.setTimeout(resolve, 250));
-  while (Date.now() < deadline) {
-    const response = await fetch("/api/markets/catalog/status");
-    if (!response.ok) return;
-    const status = await response.json();
-    const venues = status?.venues ?? {};
-    if (venues.polymarket?.running !== true && venues.kalshi?.running !== true) return;
-    await new Promise((resolve) => window.setTimeout(resolve, 1000));
-  }
-  throw new Error("Exhaustive market catalog refresh timed out after 120 seconds");
-}
-
 export function useMarkets(): UseMarketsReturn {
   const [polymarkets, setPolymarkets] = useState<Market[]>([]);
   const [kalshiMarkets, setKalshiMarkets] = useState<Market[]>([]);
@@ -88,27 +90,21 @@ export function useMarkets(): UseMarketsReturn {
   const [warning, setWarning] = useState<string | null>(null);
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
   const [fromCache, setFromCache] = useState({ poly: false, kalshi: false });
+  const [catalogStatus, setCatalogStatus] = useState<CatalogStatus | null>(null);
+  const latestFilters = useRef<MarketFilters | null>(null);
 
   const refresh = useCallback(async (filters: MarketFilters, forceRefresh = false) => {
+    latestFilters.current = filters;
     setLoading(true);
     setError(null);
     setWarning(null);
 
     try {
-      let qs = buildQueryParams(filters, forceRefresh);
-      let [polyResult, kalshiResult] = await Promise.all([
+      const qs = buildQueryParams(filters, forceRefresh);
+      const [polyResult, kalshiResult] = await Promise.all([
         fetchVenue(`/api/markets/polymarket?${qs}`, "Polymarket"),
         fetchVenue(`/api/markets/kalshi?${qs}`, "Kalshi"),
       ]);
-      if (forceRefresh) {
-        await waitForCatalogRefresh();
-        qs = buildQueryParams(filters, false);
-        [polyResult, kalshiResult] = await Promise.all([
-          fetchVenue(`/api/markets/polymarket?${qs}`, "Polymarket"),
-          fetchVenue(`/api/markets/kalshi?${qs}`, "Kalshi"),
-        ]);
-      }
-
       const failedReads = [
         polyResult.ok ? null : polyResult.error,
         kalshiResult.ok ? null : kalshiResult.error,
@@ -119,13 +115,17 @@ export function useMarkets(): UseMarketsReturn {
         }
       }
 
-      const polyData = polyResult.ok ? polyResult.data : { markets: [], from_cache: false };
-      const kalshiData = kalshiResult.ok ? kalshiResult.data : { markets: [], from_cache: false };
+      const polyData: MarketsResponse = polyResult.ok ? polyResult.data : { markets: [], from_cache: false };
+      const kalshiData: MarketsResponse = kalshiResult.ok ? kalshiResult.data : { markets: [], from_cache: false };
 
       setPolymarkets(polyData.markets);
       setKalshiMarkets(kalshiData.markets);
       setFromCache({ poly: polyData.from_cache, kalshi: kalshiData.from_cache });
-      setWarning([polyData.warning, kalshiData.warning, ...failedReads].filter(Boolean).join(" ") || null);
+      setCatalogStatus({ venues: { polymarket: polyData.catalog, kalshi: kalshiData.catalog } });
+      const updateMessage = forceRefresh
+        ? "Catalog update started; showing the latest complete local snapshot."
+        : null;
+      setWarning([updateMessage, polyData.warning, kalshiData.warning, ...failedReads].filter(Boolean).join(" ") || null);
       setLastRefreshed(new Date());
     } catch (err) {
       const message = err instanceof Error ? err.message : "Unknown error";
@@ -139,5 +139,26 @@ export function useMarkets(): UseMarketsReturn {
     }
   }, []);
 
-  return { polymarkets, kalshiMarkets, loading, error, warning, lastRefreshed, fromCache, refresh };
+  useEffect(() => {
+    const venues = catalogStatus?.venues;
+    if (venues?.polymarket?.running !== true && venues?.kalshi?.running !== true) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const response = await fetch("/api/markets/catalog/status");
+        if (!response.ok) return;
+        const status = (await response.json()) as CatalogStatus;
+        setCatalogStatus(status);
+        const currentVenues = status.venues ?? {};
+        if (currentVenues.polymarket?.running !== true && currentVenues.kalshi?.running !== true) {
+          window.clearInterval(timer);
+          if (latestFilters.current) void refresh(latestFilters.current, false);
+        }
+      } catch {
+        // Keep the last complete snapshot visible during transient status failures.
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [catalogStatus?.venues?.polymarket?.running, catalogStatus?.venues?.kalshi?.running, refresh]);
+
+  return { polymarkets, kalshiMarkets, loading, error, warning, lastRefreshed, fromCache, catalogStatus, refresh };
 }

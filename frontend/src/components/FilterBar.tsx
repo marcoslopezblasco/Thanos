@@ -15,6 +15,9 @@ interface FilterBarProps {
   loading: boolean;
   lastRefreshed: Date | null;
   fromCache: { poly: boolean; kalshi: boolean };
+  catalogStatus: {
+    venues: Record<string, { running?: boolean; pages?: number; count?: number; storedCount?: number; finishedAt?: string; error?: string | null } | undefined>;
+  } | null;
 }
 
 export function FilterBar({
@@ -31,6 +34,7 @@ export function FilterBar({
   loading,
   lastRefreshed,
   fromCache,
+  catalogStatus,
 }: FilterBarProps) {
   function updateFilter<K extends keyof MarketFilters>(key: K, value: MarketFilters[K]) {
     onFiltersChange({ ...filters, [key]: value });
@@ -153,6 +157,24 @@ export function FilterBar({
               (served from local catalog{fromCache.poly && fromCache.kalshi ? " - both" : fromCache.poly ? " - Poly" : " - Kalshi"})
             </span>
           )}
+        </div>
+      )}
+      {catalogStatus && (
+        <div className="flex items-center gap-4 text-xs text-gray-500">
+          {(["polymarket", "kalshi"] as const).map((venue) => {
+            const status = catalogStatus.venues[venue];
+            if (!status) return null;
+            const label = venue === "polymarket" ? "Polymarket" : "Kalshi";
+            return (
+              <span key={venue} className={status.error ? "text-red-400" : status.running ? "text-blue-400" : "text-gray-500"}>
+                {label}: {status.running
+                  ? `updating · ${status.pages ?? 0} pages · ${status.count ?? 0} markets`
+                  : status.error
+                    ? `update failed · ${status.storedCount ?? 0} stored`
+                    : `${status.storedCount ?? 0} stored`}
+              </span>
+            );
+          })}
         </div>
       )}
     </div>

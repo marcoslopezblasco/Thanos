@@ -214,6 +214,42 @@ class Store:
 
                 CREATE INDEX IF NOT EXISTS idx_market_catalog_active
                 ON market_catalog(venue, active, last_seen_at);
+
+                CREATE INDEX IF NOT EXISTS idx_market_catalog_filters
+                ON market_catalog(venue, active, end_date, volume, liquidity);
+
+                CREATE TABLE IF NOT EXISTS market_catalog_staging (
+                    venue TEXT NOT NULL,
+                    crawl_id TEXT NOT NULL,
+                    market_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    event_title TEXT NOT NULL DEFAULT '',
+                    subtitle TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    series_ticker TEXT NOT NULL DEFAULT '',
+                    end_date TEXT NOT NULL DEFAULT '',
+                    volume REAL NOT NULL DEFAULT 0,
+                    liquidity REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (venue, crawl_id, market_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS market_catalog_crawls (
+                    crawl_id TEXT PRIMARY KEY,
+                    venue TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    pages INTEGER NOT NULL DEFAULT 0,
+                    raw_count INTEGER NOT NULL DEFAULT 0,
+                    accepted_count INTEGER NOT NULL DEFAULT 0,
+                    duplicate_count INTEGER NOT NULL DEFAULT 0,
+                    invalid_count INTEGER NOT NULL DEFAULT 0,
+                    error TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_market_catalog_crawls_venue
+                ON market_catalog_crawls(venue, started_at DESC);
                 """
             )
             columns = {
@@ -241,33 +277,54 @@ class Store:
             self._backfill_whitelist_yes_mapping()
             self._conn.commit()
 
-    def upsert_market_catalog(self, venue: str, markets: list[dict[str, Any]], crawl_id: str) -> int:
+    def recover_abandoned_market_catalog_crawls(self) -> None:
+        """Called only by the primary crawler so read-only workers cannot disrupt it."""
+        with self._lock:
+            self._conn.execute(
+                """UPDATE market_catalog_crawls
+                   SET status = 'failed', finished_at = ?, error = 'backend restarted during crawl'
+                   WHERE status = 'running'""",
+                (utc_now(),),
+            )
+            self._conn.execute("DELETE FROM market_catalog_staging")
+            self._conn.commit()
+
+    def start_market_catalog_crawl(self, venue: str, crawl_id: str) -> None:
         now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO market_catalog_crawls (crawl_id, venue, status, started_at) VALUES (?, ?, 'running', ?)",
+                (crawl_id, venue, now),
+            )
+            self._conn.execute("DELETE FROM market_catalog_staging WHERE venue = ?", (venue,))
+            self._conn.commit()
+
+    def upsert_market_catalog(self, venue: str, markets: list[dict[str, Any]], crawl_id: str) -> int:
         rows = []
         for market in markets:
             market_id = str(market.get("id") or "")
             if market_id:
                 rows.append((
-                    venue, market_id, json.dumps(market), now, now, crawl_id,
+                    venue, crawl_id, market_id, json.dumps(market),
                     str(market.get("title") or ""), str(market.get("event_title") or ""),
-                    str(market.get("category") or ""), str(market.get("end_date") or ""),
+                    str(market.get("subtitle") or ""), str(market.get("category") or ""),
+                    str(market.get("series_ticker") or ""), str(market.get("end_date") or ""),
                     float(market.get("volume") or 0), float(market.get("liquidity") or 0),
                 ))
         with self._lock:
             self._conn.executemany(
                 """
-                INSERT INTO market_catalog
-                    (venue, market_id, payload_json, first_seen_at, last_seen_at, crawl_id, active,
-                     title, event_title, category, end_date, volume, liquidity)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(venue, market_id) DO UPDATE SET
+                INSERT INTO market_catalog_staging
+                    (venue, crawl_id, market_id, payload_json, title, event_title, subtitle,
+                     category, series_ticker, end_date, volume, liquidity)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(venue, crawl_id, market_id) DO UPDATE SET
                     payload_json = excluded.payload_json,
-                    last_seen_at = excluded.last_seen_at,
-                    crawl_id = excluded.crawl_id,
-                    active = 1,
                     title = excluded.title,
                     event_title = excluded.event_title,
+                    subtitle = excluded.subtitle,
                     category = excluded.category,
+                    series_ticker = excluded.series_ticker,
                     end_date = excluded.end_date,
                     volume = excluded.volume,
                     liquidity = excluded.liquidity
@@ -277,14 +334,100 @@ class Store:
             self._conn.commit()
         return len(rows)
 
-    def finish_market_catalog_crawl(self, venue: str, crawl_id: str) -> None:
-        """Tombstone markets absent from a successfully completed exhaustive crawl."""
+    def update_market_catalog_crawl(self, crawl_id: str, **metrics: Any) -> None:
+        allowed = {"pages", "raw_count", "accepted_count", "duplicate_count", "invalid_count"}
+        values = {key: value for key, value in metrics.items() if key in allowed}
+        if not values:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in values)
         with self._lock:
             self._conn.execute(
-                "UPDATE market_catalog SET active = 0 WHERE venue = ? AND crawl_id != ?",
-                (venue, crawl_id),
+                f"UPDATE market_catalog_crawls SET {assignments} WHERE crawl_id = ?",
+                (*values.values(), crawl_id),
             )
             self._conn.commit()
+
+    def finish_market_catalog_crawl(self, venue: str, crawl_id: str) -> None:
+        """Atomically activate a successfully completed exhaustive crawl."""
+        now = utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN")
+            self._conn.execute("UPDATE market_catalog SET active = 0 WHERE venue = ?", (venue,))
+            self._conn.execute(
+                """
+                INSERT INTO market_catalog
+                    (venue, market_id, payload_json, first_seen_at, last_seen_at, crawl_id, active,
+                     title, event_title, category, end_date, volume, liquidity)
+                SELECT venue, market_id, payload_json, ?, ?, crawl_id, 1,
+                       title, event_title, category, end_date, volume, liquidity
+                FROM market_catalog_staging WHERE venue = ? AND crawl_id = ?
+                ON CONFLICT(venue, market_id) DO UPDATE SET
+                    payload_json = excluded.payload_json, last_seen_at = excluded.last_seen_at,
+                    crawl_id = excluded.crawl_id, active = 1, title = excluded.title,
+                    event_title = excluded.event_title, category = excluded.category,
+                    end_date = excluded.end_date, volume = excluded.volume, liquidity = excluded.liquidity
+                """,
+                (now, now, venue, crawl_id),
+            )
+            self._conn.execute(
+                "UPDATE market_catalog_crawls SET status = 'succeeded', finished_at = ?, error = NULL WHERE crawl_id = ?",
+                (now, crawl_id),
+            )
+            self._conn.execute("DELETE FROM market_catalog_staging WHERE venue = ? AND crawl_id = ?", (venue, crawl_id))
+            self._conn.commit()
+
+    def fail_market_catalog_crawl(self, venue: str, crawl_id: str, error: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE market_catalog_crawls SET status = 'failed', finished_at = ?, error = ? WHERE crawl_id = ?",
+                (utc_now(), error, crawl_id),
+            )
+            self._conn.execute("DELETE FROM market_catalog_staging WHERE venue = ? AND crawl_id = ?", (venue, crawl_id))
+            self._conn.commit()
+
+    def latest_market_catalog_crawl(self, venue: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM market_catalog_crawls WHERE venue = ? ORDER BY started_at DESC LIMIT 1", (venue,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def search_market_catalog(
+        self, venue: str, *, search: str = "", end_date_min: str = "", end_date_max: str = "",
+        volume_min: float = 0, liquidity_min: float = 0, limit: int = 50_000, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        clauses = ["venue = ?", "active = 1"]
+        params: list[Any] = [venue]
+        if end_date_min:
+            clauses.append("end_date != '' AND substr(end_date, 1, 10) >= ?")
+            params.append(end_date_min[:10])
+        if end_date_max:
+            clauses.append("end_date != '' AND substr(end_date, 1, 10) <= ?")
+            params.append(end_date_max[:10])
+        if volume_min > 0:
+            clauses.append("volume >= ?")
+            params.append(volume_min)
+        if liquidity_min > 0:
+            clauses.append("liquidity >= ?")
+            params.append(liquidity_min)
+        if search.strip():
+            needle = f"%{search.strip().casefold()}%"
+            clauses.append("(lower(title) LIKE ? OR lower(event_title) LIKE ? OR lower(category) LIKE ? OR lower(market_id) LIKE ? OR lower(payload_json) LIKE ?)")
+            params.extend([needle] * 5)
+        where = " AND ".join(clauses)
+        with self._lock:
+            total = int(self._conn.execute(f"SELECT COUNT(*) FROM market_catalog WHERE {where}", params).fetchone()[0])
+            rows = self._conn.execute(
+                f"SELECT payload_json FROM market_catalog WHERE {where} ORDER BY volume DESC LIMIT ? OFFSET ?",
+                (*params, max(1, limit), max(0, offset)),
+            ).fetchall()
+        markets = []
+        for row in rows:
+            try:
+                markets.append(json.loads(row["payload_json"]))
+            except json.JSONDecodeError:
+                continue
+        return markets, total
 
     def list_market_catalog(self, venue: str, *, active_only: bool = True, limit: int = 5000) -> list[dict[str, Any]]:
         query = "SELECT payload_json FROM market_catalog WHERE venue = ?"

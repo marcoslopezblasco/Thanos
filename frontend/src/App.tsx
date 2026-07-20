@@ -25,7 +25,7 @@ const EMPTY_MATCHES: MarketMatchMap = {};
 const EMPTY_KEY_SET = new Set<string>();
 
 export default function App() {
-  const { polymarkets, kalshiMarkets, loading, error, warning, lastRefreshed, fromCache, refresh } =
+  const { polymarkets, kalshiMarkets, loading, error, warning, lastRefreshed, fromCache, catalogStatus, refresh } =
     useMarkets();
   const [searchQuery, setSearchQuery] = useState("");
   const deferredSearchQuery = useDeferredValue(searchQuery);
@@ -310,6 +310,7 @@ export default function App() {
                 loading={loading}
                 lastRefreshed={lastRefreshed}
                 fromCache={fromCache}
+                catalogStatus={catalogStatus}
                 suggestedMatchingEnabled={suggestedMatchingEnabled}
                 onSuggestedMatchingEnabledChange={setSuggestedMatchingEnabled}
                 allowMultiplePairs={allowMultiplePairs}

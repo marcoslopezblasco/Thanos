@@ -214,8 +214,14 @@ async def _get_json(client: httpx.AsyncClient, url: str, params: dict | list[tup
     for attempt in range(POLY_RATE_LIMIT_ATTEMPTS):
         if POLY_REQUEST_SPACING_SECONDS > 0:
             await asyncio.sleep(POLY_REQUEST_SPACING_SECONDS)
-        resp = await client.get(url, params=params)
-        if resp.status_code != 429:
+        try:
+            resp = await client.get(url, params=params)
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt == POLY_RATE_LIMIT_ATTEMPTS - 1:
+                raise
+            await asyncio.sleep(min(10.0, 0.75 * (2 ** attempt)))
+            continue
+        if resp.status_code not in {429, 500, 502, 503, 504}:
             resp.raise_for_status()
             return resp.json()
         await asyncio.sleep(_retry_delay(resp, attempt))
@@ -452,6 +458,7 @@ async def fetch_market_catalog(max_pages: int = 10_000) -> tuple[list[dict], boo
 async def iter_market_catalog_pages(max_pages: int = 10_000):
     """Yield normalized keyset pages so exhaustive crawls use bounded memory."""
     cursor = ""
+    seen_cursors: set[str] = set()
     async with httpx.AsyncClient(timeout=60.0) as client:
         for page_number in range(1, max_pages + 1):
             data = await _get_json(
@@ -471,6 +478,9 @@ async def iter_market_catalog_pages(max_pages: int = 10_000):
             yield markets, page_number, not bool(cursor)
             if not cursor:
                 return
+            if cursor in seen_cursors:
+                raise RuntimeError("Polymarket returned a repeated catalog cursor")
+            seen_cursors.add(cursor)
 
 
 async def fetch_balance() -> dict:

@@ -299,16 +299,22 @@ def _apply_close_params(params: dict, min_close_ts: int | None, max_close_ts: in
 
 async def _get_json(client: httpx.AsyncClient, url: str, params: dict, headers: dict) -> dict:
     for attempt in range(4):
-        resp = await client.get(url, params=params, headers=headers)
-        if resp.status_code != 429:
+        try:
+            resp = await client.get(url, params=params, headers=headers)
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt == 3:
+                raise
+            await asyncio.sleep(0.5 * (2 ** attempt))
+            continue
+        if resp.status_code not in {429, 500, 502, 503, 504}:
             resp.raise_for_status()
             return resp.json()
 
         retry_after = resp.headers.get("retry-after")
         try:
-            delay = float(retry_after) if retry_after else 1.0 + attempt
+            delay = float(retry_after) if retry_after else 0.5 * (2 ** attempt)
         except ValueError:
-            delay = 1.0 + attempt
+            delay = 0.5 * (2 ** attempt)
         await asyncio.sleep(delay)
 
     resp.raise_for_status()
@@ -579,6 +585,8 @@ async def fetch_market_catalog(max_pages: int = 10_000) -> tuple[list[dict], boo
 async def iter_market_catalog_pages(max_pages: int = 10_000):
     """Yield normalized open-market pages so exhaustive crawls use bounded memory."""
     cursor = None
+    seen_cursors: set[str] = set()
+    metadata_cache: dict[str, dict] = {}
     async with httpx.AsyncClient(timeout=60.0) as client:
         auth_headers = _build_auth_headers("GET", "/trade-api/v2/markets")
         for page_number in range(1, max_pages + 1):
@@ -592,12 +600,14 @@ async def iter_market_catalog_pages(max_pages: int = 10_000):
             data = await _get_json(client, MARKETS_ENDPOINT, params, auth_headers)
             raw_markets = [raw for raw in data.get("markets", []) if _open_status(raw)]
             event_tickers = sorted({str(raw.get("event_ticker") or "") for raw in raw_markets} - {""})
-            metadata = await _fetch_event_metadata(client, event_tickers) if event_tickers else {}
+            missing_tickers = [ticker for ticker in event_tickers if ticker not in metadata_cache]
+            if missing_tickers:
+                metadata_cache.update(await _fetch_event_metadata(client, missing_tickers))
             markets = [
                 _normalize_market(
                     raw,
-                    event_title=metadata.get(str(raw.get("event_ticker") or ""), {}).get("title", ""),
-                    event_category=metadata.get(str(raw.get("event_ticker") or ""), {}).get("category", ""),
+                    event_title=metadata_cache.get(str(raw.get("event_ticker") or ""), {}).get("title", ""),
+                    event_category=metadata_cache.get(str(raw.get("event_ticker") or ""), {}).get("category", ""),
                 )
                 for raw in raw_markets
             ]
@@ -605,6 +615,10 @@ async def iter_market_catalog_pages(max_pages: int = 10_000):
             yield markets, page_number, not bool(cursor)
             if not cursor:
                 return
+            cursor_text = str(cursor)
+            if cursor_text in seen_cursors:
+                raise RuntimeError("Kalshi returned a repeated catalog cursor")
+            seen_cursors.add(cursor_text)
 
 
 async def fetch_balance() -> dict:

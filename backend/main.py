@@ -9,10 +9,10 @@ import asyncio
 import httpx
 from ai_pair_review import pair_review_status, review_pair_batch
 from bot_engine import BotModeRequest, BotSettingsUpdate, bot_controller
-from polymarket_data import fetch_all_markets as fetch_polymarket, fetch_balance as fetch_poly_balance
-from kalshi import BASE_URL as KALSHI_BASE_URL, _build_auth_headers as kalshi_auth_headers, fetch_all_markets as fetch_kalshi, fetch_balance as fetch_kalshi_balance
+from polymarket_data import fetch_balance as fetch_poly_balance
+from kalshi import BASE_URL as KALSHI_BASE_URL, _build_auth_headers as kalshi_auth_headers, fetch_balance as fetch_kalshi_balance
 from market_stream import market_stream
-from market_catalog import filter_catalog, market_catalog
+from market_catalog import market_catalog
 from node_role import is_primary_node, node_role, primary_required_message
 from cache import cache
 from polymarket_redeemer import polymarket_redeemer
@@ -79,6 +79,7 @@ async def _fetch_markets(
 
 @app.on_event("startup")
 async def startup_event():
+    store.recover_abandoned_market_catalog_crawls()
     await market_catalog.start()
     await market_stream.start()
     if is_primary_node():
@@ -93,8 +94,8 @@ async def shutdown_event():
         await settlement_reconciler.shutdown()
         await polymarket_redeemer.shutdown()
         await bot_controller.shutdown()
-    await market_stream.shutdown()
     await market_catalog.shutdown()
+    await market_stream.shutdown()
 
 
 def _require_primary_node(action: str) -> None:
@@ -111,26 +112,28 @@ async def get_polymarket_markets(
     liquidity_min: float = Query(default=0, description="Minimum liquidity in USD"),
     max_pages: int = Query(default=5, ge=1, description="Deprecated; catalog crawls are exhaustive"),
     force_refresh: bool = Query(default=False, description="Run a new exhaustive catalog crawl"),
+    limit: int = Query(default=50_000, ge=1, le=50_000),
+    offset: int = Query(default=0, ge=0),
 ):
     del max_pages
     if force_refresh:
-        asyncio.create_task(market_catalog.refresh("polymarket"))
+        await market_catalog.request_refresh("polymarket")
     status = market_catalog.status()["venues"]["polymarket"]
-    catalog_markets = store.list_market_catalog("polymarket")
-    if not catalog_markets:
-        catalog_markets = await fetch_polymarket(max_pages=5)
-    markets = filter_catalog(
-        catalog_markets, search=search,
+    markets, total = store.search_market_catalog(
+        "polymarket", search=search,
         end_date_min=end_date_min, end_date_max=end_date_max,
         volume_min=volume_min, liquidity_min=liquidity_min,
+        limit=limit, offset=offset,
     )
 
     return {
         "markets": markets,
         "count": len(markets),
+        "total_matching_count": total,
+        "next_offset": offset + len(markets) if offset + len(markets) < total else None,
         "from_cache": True,
         "cache_age_seconds": None,
-        "warning": status.get("error"),
+        "warning": status.get("error") or status.get("warning"),
         "catalog": status,
     }
 
@@ -144,26 +147,28 @@ async def get_kalshi_markets(
     liquidity_min: float = Query(default=0, description="Minimum liquidity in USD"),
     max_pages: int = Query(default=5, ge=1, description="Deprecated; catalog crawls are exhaustive"),
     force_refresh: bool = Query(default=False, description="Run a new exhaustive catalog crawl"),
+    limit: int = Query(default=50_000, ge=1, le=50_000),
+    offset: int = Query(default=0, ge=0),
 ):
     del max_pages
     if force_refresh:
-        asyncio.create_task(market_catalog.refresh("kalshi"))
+        await market_catalog.request_refresh("kalshi")
     status = market_catalog.status()["venues"]["kalshi"]
-    catalog_markets = store.list_market_catalog("kalshi")
-    if not catalog_markets:
-        catalog_markets = await fetch_kalshi(max_pages=5)
-    markets = filter_catalog(
-        catalog_markets, search=search,
+    markets, total = store.search_market_catalog(
+        "kalshi", search=search,
         end_date_min=end_date_min, end_date_max=end_date_max,
         volume_min=volume_min, liquidity_min=liquidity_min,
+        limit=limit, offset=offset,
     )
 
     return {
         "markets": markets,
         "count": len(markets),
+        "total_matching_count": total,
+        "next_offset": offset + len(markets) if offset + len(markets) < total else None,
         "from_cache": True,
         "cache_age_seconds": None,
-        "warning": status.get("error"),
+        "warning": status.get("error") or status.get("warning"),
         "catalog": status,
     }
 
