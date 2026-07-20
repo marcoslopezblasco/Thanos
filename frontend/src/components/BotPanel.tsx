@@ -126,7 +126,13 @@ export function BotPanel() {
               <Toggle label="Open" checked={draft.open_enabled} onChange={(v) => update("open_enabled", v)} />
               <NumberField label="Min net edge %" value={draft.min_net_edge * 100} step={0.1} onChange={(v) => update("min_net_edge", v / 100)} />
               <NumberField label="Max slippage %" value={draft.max_leg_slippage * 100} step={0.1} onChange={(v) => update("max_leg_slippage", v / 100)} />
-              <NumberField label="Fixed trade $" value={draft.fixed_trade_dollars} step={10} onChange={(v) => update("fixed_trade_dollars", v)} />
+              <NumberField
+                label="Target trade $"
+                value={draft.fixed_trade_dollars}
+                step={10}
+                tooltip="Target total capital per paired trade. Dynamic minimum sizing may raise this to satisfy Polymarket's $1 minimum; max-capital and balance checks still apply."
+                onChange={(v) => update("fixed_trade_dollars", v)}
+              />
               <NumberField label="Min hours left" value={draft.min_hours_to_close} step={1} onChange={(v) => update("min_hours_to_close", v)} />
             </SettingsGroup>
 
@@ -391,7 +397,7 @@ function LiveConfirmModal({
 
         <div className="px-5 py-4 space-y-4">
           <div className="grid grid-cols-2 gap-3 text-xs">
-            <ConfirmMetric label="Fixed trade" value={`$${settings.fixed_trade_dollars.toFixed(2)}`} />
+            <ConfirmMetric label="Target trade" value={`$${settings.fixed_trade_dollars.toFixed(2)}`} />
             <ConfirmMetric label="Min net edge" value={`${(settings.min_net_edge * 100).toFixed(2)}%`} />
             <ConfirmMetric label="Max capital" value={`$${settings.max_total_capital.toFixed(2)}`} />
             <ConfirmMetric label="Max positions" value={String(settings.max_open_positions)} />

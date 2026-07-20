@@ -1,5 +1,6 @@
 ﻿import { useEffect, useMemo, useState } from "react";
 import type { ArbitragePosition, Market } from "../types";
+import { Fragment } from "react";
 import { getSettlingState, type SettlingState } from "../utils/settlement";
 
 const FEE_STORAGE_KEY = "arbitroly:fees";
@@ -66,7 +67,7 @@ export function PositionsPanel({ positions, onRemove }: PositionsPanelProps) {
     () =>
       positions
         .filter((p) => p.source === "bot" && p.executionMode !== "paper")
-        .sort(recoveryFirstSort),
+        .sort(newestTradeFirstSort),
     [positions],
   );
   const botStats = useMemo(() => calcBotStats(botHistory), [botHistory]);
@@ -531,7 +532,7 @@ function TradeHistoryPanel({
   stats: BotStats;
   liveData: Record<string, LiveEntry>;
 }) {
-  const recent = positions.slice(0, 8);
+  const history = [...positions].sort(newestTradeFirstSort);
 
   return (
     <section className="bg-gray-900 border border-gray-800 rounded-lg overflow-hidden">
@@ -554,10 +555,10 @@ function TradeHistoryPanel({
         <HistoryMetric label="Win Rate" value={stats.winRate === null ? "-" : `${stats.winRate.toFixed(0)}%`} />
       </div>
 
-      {recent.length === 0 ? (
+      {history.length === 0 ? (
         <div className="px-4 py-5 text-sm text-gray-600">No live bot trades yet.</div>
       ) : (
-        <div className="overflow-auto" style={{ maxHeight: "196px" }}>
+        <div className="overflow-auto" style={{ maxHeight: "360px" }}>
           <table className="w-full text-sm text-left">
             <thead className="sticky top-0 bg-gray-900/95 backdrop-blur z-10">
               <tr className="text-[11px] text-gray-500 uppercase tracking-wide border-b border-gray-800">
@@ -570,7 +571,7 @@ function TradeHistoryPanel({
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-800/50">
-              {recent.map((pos) => {
+              {history.map((pos, index) => {
                 const isClosed = pos.status === "closed";
                 const isOneSided = pos.recoveryState === "one_sided";
                 const isRecoveryStopped = pos.recoveryState === "recovery_stopped";
@@ -586,11 +587,27 @@ function TradeHistoryPanel({
                 const pnl = isUnpaired ? 0 : isClosed ? Number(pos.realizedPnl ?? 0) : pos.lockedProfit;
                 const pct = pos.totalCapital > 0 ? (pnl / pos.totalCapital) * 100 : 0;
                 const stateLabel = isOneSided ? "RECOVERY" : isRecoveryStopped ? "UNPAIRED" : isTerminalOneSided ? "SETTLING" : isRecovered ? "RECOVERED" : isClosed ? "CLOSED" : settling.settling ? "SETTLING" : "OPEN";
+                const tradeDate = formatTradeDate(pos.addedAt);
+                const previousTrade = index > 0 ? history[index - 1] : undefined;
+                const previousTradeDate = previousTrade ? formatTradeDate(previousTrade.addedAt) : null;
 
                 return (
-                  <tr key={pos.id} className="hover:bg-gray-800/30 transition-colors">
+                  <Fragment key={pos.id}>
+                  {tradeDate !== previousTradeDate && (
+                    <tr className="bg-gray-950/70 border-y border-gray-800">
+                      <td colSpan={6} className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
+                        {tradeDate}
+                      </td>
+                    </tr>
+                  )}
+                  <tr className="hover:bg-gray-800/30 transition-colors">
                     <td className="px-2 py-1.5 text-xs text-gray-500 whitespace-nowrap">
-                      {formatCompactDate(pos.closedAt ?? pos.addedAt)}
+                      <div>{formatTradeTime(pos.addedAt)}</div>
+                      {pos.closedAt && (
+                        <div className="text-[10px] text-gray-600" title={`Closed ${formatDateTimeLong(pos.closedAt)}`}>
+                          closed {formatTradeTime(pos.closedAt)}
+                        </div>
+                      )}
                     </td>
                     <td className="px-2 py-1.5 min-w-[260px] leading-tight">
                       <div className="text-xs text-blue-300 truncate max-w-[460px]" title={pos.polyTitle}>
@@ -667,6 +684,7 @@ function TradeHistoryPanel({
                       )}
                     </td>
                   </tr>
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -726,6 +744,12 @@ function recoveryFirstSort(a: ArbitragePosition, b: ArbitragePosition) {
   const bRecovery = recoveryRank(b);
   if (aRecovery !== bRecovery) return bRecovery - aRecovery;
   return tradeTimestamp(b) - tradeTimestamp(a);
+}
+
+function newestTradeFirstSort(a: ArbitragePosition, b: ArbitragePosition) {
+  const aTime = Date.parse(a.addedAt);
+  const bTime = Date.parse(b.addedAt);
+  return (Number.isFinite(bTime) ? bTime : 0) - (Number.isFinite(aTime) ? aTime : 0);
 }
 
 function recoveryRank(pos: ArbitragePosition) {
@@ -798,14 +822,34 @@ function toneForNumber(value: number) {
   return "text-gray-300";
 }
 
-function formatCompactDate(d: string) {
+function formatTradeDate(d: string) {
   try {
     return new Date(d).toLocaleString("en-US", {
+      weekday: "short",
       month: "short",
       day: "numeric",
+      year: "numeric",
+    });
+  } catch {
+    return d;
+  }
+}
+
+function formatTradeTime(d: string) {
+  try {
+    return new Date(d).toLocaleString("en-US", {
       hour: "2-digit",
       minute: "2-digit",
+      second: "2-digit",
     });
+  } catch {
+    return d;
+  }
+}
+
+function formatDateTimeLong(d: string) {
+  try {
+    return new Date(d).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "medium" });
   } catch {
     return d;
   }
