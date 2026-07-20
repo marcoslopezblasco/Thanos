@@ -36,7 +36,7 @@ async def _with_deadline(iterator, timeout_seconds: int):
 class MarketCatalog:
     def __init__(self) -> None:
         self.interval_seconds = _env_int("MARKET_CATALOG_REFRESH_SECONDS", 900)
-        self.crawl_timeout_seconds = _env_int("MARKET_CATALOG_CRAWL_TIMEOUT_SECONDS", 600)
+        self.crawl_timeout_seconds = _env_int("MARKET_CATALOG_CRAWL_TIMEOUT_SECONDS", 1800)
         self.count_drop_warning_percent = min(99, _env_int("MARKET_CATALOG_COUNT_DROP_WARNING_PERCENT", 50))
         self._task: asyncio.Task | None = None
         self._refresh_tasks: dict[str, asyncio.Task | None] = {"polymarket": None, "kalshi": None}
