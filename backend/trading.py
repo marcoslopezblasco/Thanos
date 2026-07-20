@@ -175,6 +175,26 @@ def _price(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.0001"))
 
 
+def _poly_exact_share_limit_price(
+    displayed_ask: Decimal,
+    contracts: Decimal,
+    max_spend: Decimal,
+) -> Decimal:
+    """Return a marketable price whose exact-share maker amount has cent precision."""
+    tick = Decimal("0.001")
+    candidate = displayed_ask.quantize(tick, rounding=ROUND_CEILING)
+    max_price = max_spend / contracts
+    while candidate <= max_price and candidate < Decimal("1"):
+        cost = contracts * candidate
+        if cost == cost.quantize(Decimal("0.01")):
+            return candidate
+        candidate += tick
+    raise LiquidityMiss(
+        "Polymarket exact-share order has no marketable cent-precise price "
+        "inside the edge-aware spend cap"
+    )
+
+
 def _elapsed_ms(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 3)
 
@@ -645,6 +665,13 @@ def _execute_open_trade_sync(req: OpenTradeRequest, poly_market: dict, kalshi_ma
         timing["polyOrderMs"] = _elapsed_ms(order_started)
 
     timing["syncTotalMs"] = _elapsed_ms(sync_started)
+    actual_poly_spend = Decimal(str(poly_result.get("filled_cost") or poly_spend))
+    actual_poly_price = _money(actual_poly_spend / contracts)
+    actual_total_spend = actual_poly_spend + kalshi_spend
+    if actual_total_spend > req.max_total_cost:
+        raise RuntimeError(
+            f"Confirmed gross spend {actual_total_spend} exceeds max {req.max_total_cost}"
+        )
 
     return {
         "status": "opened",
@@ -654,8 +681,8 @@ def _execute_open_trade_sync(req: OpenTradeRequest, poly_market: dict, kalshi_ma
         "poly": {
             "market_id": req.poly_id,
             "action": req.poly_action,
-            "price": str(poly_ask),
-            "spend": str(poly_spend),
+            "price": str(actual_poly_price),
+            "spend": str(actual_poly_spend),
             "order": poly_result,
         },
         "kalshi": {
@@ -665,7 +692,7 @@ def _execute_open_trade_sync(req: OpenTradeRequest, poly_market: dict, kalshi_ma
             "spend": str(kalshi_spend),
             "order": kalshi_result,
         },
-        "gross_spend": str(total_spend),
+        "gross_spend": str(actual_total_spend),
         "timing": timing,
     }
 
@@ -1364,7 +1391,8 @@ def _place_poly_buy(
     _ensure_polymarket_open_allowed()
     token_id = _poly_token_id(market_id, action)
     _assert_no_pending_poly_order(token_id)
-    limit_cost = _money(contracts * max_price)
+    order_price = _poly_exact_share_limit_price(max_price, contracts, max_spend)
+    limit_cost = _money(contracts * order_price)
     if limit_cost > max_spend:
         raise RuntimeError(f"Polymarket exact-share buy cost {limit_cost} exceeds max spend {max_spend}")
     if spend < POLY_MIN_MARKET_BUY_DOLLARS:
@@ -1375,12 +1403,12 @@ def _place_poly_buy(
     store.create_execution_order({
         "intentId": intent_id, "venue": "polymarket", "marketId": market_id,
         "tokenId": token_id, "side": "BUY", "orderType": "FOK",
-        "requestedSize": str(contracts), "limitPrice": str(max_price), "state": "created",
+        "requestedSize": str(contracts), "limitPrice": str(order_price), "state": "created",
     })
     with _POLY_CLIENT_LOCK:
         signed = client.create_limit_order(
             token_id=token_id,
-            price=str(_price(max_price)),
+            price=str(_price(order_price)),
             size=str(contracts),
             side="BUY",
         )
@@ -1393,7 +1421,7 @@ def _place_poly_buy(
             if _is_liquidity_rejection_text(str(exc)):
                 raise LiquidityMiss(f"Polymarket exact-share FOK did not fill: {exc}") from exc
             raise
-        response = _poly_sdk_order_response(result, filled_shares=contracts, price=max_price, action="buy")
+        response = _poly_sdk_order_response(result, filled_shares=contracts, price=order_price, action="buy")
         response = _resolve_poly_order(client, response, intent_id, market_id, contracts)
     # A conclusive matched order acknowledgement is the authoritative fill
     # boundary. Conditional-token inventory is eventually consistent and must
@@ -1430,6 +1458,7 @@ def _verify_poly_buy_inventory(
                     state="matched",
                     details={
                         "inventoryVerified": True,
+                        "inventoryVerificationPending": False,
                         "inventoryBalance": str(latest),
                         "inventoryVerificationAttempts": attempt + 1,
                     },
@@ -1439,13 +1468,15 @@ def _verify_poly_buy_inventory(
             last_error = str(exc)
         if attempt < 19:
             time.sleep(0.1)
-    # The order acknowledgement remains recorded, but a persistent inventory
-    # mismatch becomes non-terminal so health gates and token locks fail closed.
+    # A matched venue acknowledgement is terminal. Inventory indexing is
+    # eventually consistent, so record lag as verification metadata without
+    # converting a conclusive fill into an ambiguous order or global block.
     store.update_execution_order(
         intent_id,
-        state="matched_inventory_pending",
+        state="matched",
         details={
             "inventoryVerified": False,
+            "inventoryVerificationPending": True,
             "inventoryBalance": str(latest),
             "inventoryVerificationAttempts": 20,
             "inventoryVerificationError": last_error,

@@ -110,7 +110,7 @@ def test_background_inventory_verification_preserves_matched_state(monkeypatch):
     assert updates[-1][1]["details"]["inventoryVerified"] is True
 
 
-def test_background_inventory_mismatch_fails_closed_without_delaying_order(monkeypatch):
+def test_background_inventory_lag_does_not_make_matched_order_ambiguous(monkeypatch):
     updates = []
 
     class FakeStore:
@@ -127,8 +127,25 @@ def test_background_inventory_mismatch_fails_closed_without_delaying_order(monke
 
     trading._verify_poly_buy_inventory(object(), "token-1", Decimal("6"), "intent-1")
 
-    assert updates[-1][1]["state"] == "matched_inventory_pending"
+    assert updates[-1][1]["state"] == "matched"
     assert updates[-1][1]["details"]["inventoryVerified"] is False
+    assert updates[-1][1]["details"]["inventoryVerificationPending"] is True
+
+
+def test_exact_share_price_rounds_up_to_marketable_cent_precise_cost():
+    price = trading._poly_exact_share_limit_price(
+        Decimal("0.041"), Decimal("5"), Decimal("0.22")
+    )
+
+    assert price == Decimal("0.042")
+    assert price * Decimal("5") == Decimal("0.21")
+
+
+def test_exact_share_price_rejects_when_precision_would_break_edge_cap():
+    with pytest.raises(LiquidityMiss, match="cent-precise"):
+        trading._poly_exact_share_limit_price(
+            Decimal("0.041"), Decimal("5"), Decimal("0.205")
+        )
 
 
 def test_execution_health_blocks_on_unresolved_polymarket_order(monkeypatch):
