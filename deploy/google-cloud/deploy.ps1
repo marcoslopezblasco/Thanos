@@ -427,7 +427,8 @@ try {
 
     $safeMode = if ($KeepBotMode) { "0" } else { "1" }
     $stopBackendCommand = "if sudo systemctl is-active --quiet arbitroly-backend || sudo systemctl is-enabled --quiet arbitroly-backend; then sudo systemctl stop arbitroly-backend || true; fi"
-    $remoteCommand = "rm -rf ~/arbitroly-src && mkdir -p ~/arbitroly-src && tar -xzf ~/arbitroly-src.tar.gz -C ~/arbitroly-src && $stopBackendCommand && sudo mkdir -p /opt/arbitroly && sudo cp -a ~/arbitroly-src/. /opt/arbitroly/ && sudo env SAFE_MODE_ON_PROVISION=$safeMode bash /opt/arbitroly/deploy/google-cloud/provision.sh"
+    $normalizeShellScriptsCommand = "find ~/arbitroly-src -type f -name '*.sh' -exec sed -i 's/\r$//' {} +"
+    $remoteCommand = "rm -rf ~/arbitroly-src && mkdir -p ~/arbitroly-src && tar -xzf ~/arbitroly-src.tar.gz -C ~/arbitroly-src && $normalizeShellScriptsCommand && $stopBackendCommand && sudo mkdir -p /opt/arbitroly && sudo cp -a ~/arbitroly-src/. /opt/arbitroly/ && sudo env SAFE_MODE_ON_PROVISION=$safeMode bash /opt/arbitroly/deploy/google-cloud/provision.sh"
     if ($UseOpenSsh) {
         Invoke-OpenSshDeploy -Gcloud $Gcloud -InstanceName $InstanceName -Zone $Zone -RootPath $Root.Path -Archive $Archive -RemoteCommand $remoteCommand
     }
