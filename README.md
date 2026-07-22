@@ -26,6 +26,32 @@ npm run dev
 
 Open http://localhost:5173 and click "Refresh" to load markets.
 
+## Precision-First Proposed Markets
+
+The backend runs an additional pairing pipeline without replacing the broad
+client-side suggestions. It retrieves candidate pairs from the persisted market
+catalog, sends the complete titles and resolution rules through isolated
+proposer and adversarial-verifier passes, and persists the result. The
+`PROPOSED MARKETS` card only receives pairs when both reviews agree on the
+mapping, confidence clears the configured threshold, and neither review emits a
+risk flag.
+
+Venue close dates and settlement-confirmation timestamps are deliberately not
+used for retrieval, rejection, or cache invalidation. Only a time window stated
+in the resolution rules can make otherwise similar propositions incompatible.
+Candidate similarity scores are diagnostic retrieval metadata only. Acceptance
+and ordering are controlled by the completed AI resolution-rule consensus.
+
+```bash
+GET  /api/proposed-markets
+GET  /api/proposed-markets/status
+POST /api/proposed-markets/scan?max_pairs=60
+```
+
+Configure a pair-review provider as documented by the deployment environment.
+Without one, candidates are processed conservatively but none are surfaced.
+The default acceptance threshold is `PROPOSED_MARKETS_MIN_CONFIDENCE=0.97`.
+
 ## Polymarket Auto-Redemption
 
 The backend starts a Polymarket redeemer loop automatically. It polls

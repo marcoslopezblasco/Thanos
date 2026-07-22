@@ -4,6 +4,7 @@ import { useInterestedMarkets } from "./hooks/useInterestedMarkets";
 import { useWhitelistedPairs } from "./hooks/useWhitelistedPairs";
 import { usePositions } from "./hooks/usePositions";
 import { useLivePairMarkets } from "./hooks/useLivePairMarkets";
+import { useProposedMarkets } from "./hooks/useProposedMarkets";
 import { buildReviewCandidate, usePairReviews } from "./hooks/usePairReviews";
 import { MarketTable, type SortDir, type SortField } from "./components/MarketTable";
 import { MarketModal } from "./components/MarketModal";
@@ -11,6 +12,7 @@ import { FilterBar } from "./components/FilterBar";
 import { WhitelistedPanel } from "./components/WhitelistedPanel";
 import { PositionsPanel } from "./components/PositionsPanel";
 import { BotPanel } from "./components/BotPanel";
+import { ProposedMarketsPanel } from "./components/ProposedMarketsPanel";
 import { excludeSuggestedPairs, findSuggestedMatches, getPairKey } from "./utils/marketMatcher";
 import { pairRankingScore } from "./utils/pairRanking";
 import type { AiPairReview, Market, MarketFilters, MarketMatchMap } from "./types";
@@ -40,6 +42,13 @@ export default function App() {
   const { add, remove, isInterested } = useInterestedMarkets();
   const { pairs, addPair, removePair, removePairs, refresh: refreshWhitelist } = useWhitelistedPairs();
   const { positions, addPosition, removePosition } = usePositions();
+  const {
+    proposals: proposedMarkets,
+    status: proposedMarketsStatus,
+    loading: proposedMarketsLoading,
+    error: proposedMarketsError,
+    scan: scanProposedMarkets,
+  } = useProposedMarkets();
   const [selectedPoly, setSelectedPoly] = useState<Market | null>(null);
   const [selectedKalshi, setSelectedKalshi] = useState<Market | null>(null);
   const [lastSelectedSource, setLastSelectedSource] = useState<Market["source"] | null>(null);
@@ -251,6 +260,20 @@ export default function App() {
         />
 
         <BotPanel />
+
+        <ProposedMarketsPanel
+          proposals={proposedMarkets}
+          status={proposedMarketsStatus}
+          loading={proposedMarketsLoading}
+          error={proposedMarketsError}
+          whitelistedPairIds={whitelistedPairIds}
+          onScan={scanProposedMarkets}
+          onWhitelist={(proposal) => addPair(
+            { id: proposal.polyId, title: proposal.polyTitle },
+            { id: proposal.kalshiId, title: proposal.kalshiTitle },
+            proposal.yesMapping,
+          )}
+        />
 
         <div className="space-y-3">
           {(pairs.length > 0 || lastRefreshed || loading) && (

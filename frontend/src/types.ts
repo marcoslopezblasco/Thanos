@@ -83,6 +83,36 @@ export interface AiPairReview {
 
 export type AiPairReviewMap = Record<string, AiPairReview>;
 
+export interface ProposedMarketPair {
+  pairKey: string;
+  polyId: string;
+  polyTitle: string;
+  kalshiId: string;
+  kalshiTitle: string;
+  state: "accepted";
+  candidateScore: number;
+  confidence: number;
+  verdict: "analog" | "inverse";
+  yesMapping: "kalshi_yes" | "kalshi_no";
+  summary: string;
+  settlementAnalysis: string;
+  retrievalReasons: string[];
+  riskFlags: string[];
+  model?: string;
+  processedAt?: string;
+}
+
+export interface ProposedMarketsStatus {
+  enabled: boolean;
+  running: boolean;
+  scanning: boolean;
+  minimumConfidence: number;
+  lastScanAt?: string | null;
+  lastError?: string | null;
+  counts: Record<string, number>;
+  lastSummary?: Record<string, unknown>;
+}
+
 export interface MarketsResponse {
   markets: Market[];
   count: number;

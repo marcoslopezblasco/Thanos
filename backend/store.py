@@ -175,6 +175,23 @@ class Store:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS proposed_market_pairs (
+                    pair_key TEXT PRIMARY KEY,
+                    poly_id TEXT NOT NULL,
+                    kalshi_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    candidate_score REAL NOT NULL DEFAULT 0,
+                    confidence REAL NOT NULL DEFAULT 0,
+                    rules_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    processed_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_proposed_market_pairs_state
+                ON proposed_market_pairs(state, confidence DESC, updated_at DESC);
+
                 CREATE TABLE IF NOT EXISTS pnl_ledger (
                     id TEXT PRIMARY KEY,
                     created_at TEXT NOT NULL,
@@ -1120,6 +1137,97 @@ class Store:
             )
             self._conn.commit()
         return payload
+
+    def upsert_proposed_market_pair(self, proposal: dict[str, Any]) -> dict[str, Any]:
+        pair_key = str(proposal["pairKey"])
+        now = utc_now()
+        existing = self.get_proposed_market_pair(pair_key)
+        created_at = str((existing or {}).get("createdAt") or now)
+        state = str(proposal.get("state") or "queued")
+        processed_at = proposal.get("processedAt")
+        if state in {"accepted", "rejected", "error"} and not processed_at:
+            processed_at = now
+        payload = {
+            **proposal,
+            "pairKey": pair_key,
+            "createdAt": created_at,
+            "updatedAt": now,
+            "processedAt": processed_at,
+        }
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO proposed_market_pairs
+                    (pair_key, poly_id, kalshi_id, state, candidate_score, confidence,
+                     rules_hash, payload_json, created_at, updated_at, processed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pair_key) DO UPDATE SET
+                    poly_id = excluded.poly_id,
+                    kalshi_id = excluded.kalshi_id,
+                    state = excluded.state,
+                    candidate_score = excluded.candidate_score,
+                    confidence = excluded.confidence,
+                    rules_hash = excluded.rules_hash,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at,
+                    processed_at = excluded.processed_at
+                """,
+                (
+                    pair_key,
+                    str(proposal.get("polyId") or ""),
+                    str(proposal.get("kalshiId") or ""),
+                    state,
+                    float(proposal.get("candidateScore") or 0),
+                    float(proposal.get("confidence") or 0),
+                    str(proposal.get("rulesHash") or ""),
+                    json.dumps(payload),
+                    created_at,
+                    now,
+                    processed_at,
+                ),
+            )
+            self._conn.commit()
+        return payload
+
+    def get_proposed_market_pair(self, pair_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM proposed_market_pairs WHERE pair_key = ?",
+                (pair_key,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["payload_json"])
+        except json.JSONDecodeError:
+            return None
+
+    def list_proposed_market_pairs(self, *, state: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        query = "SELECT payload_json FROM proposed_market_pairs"
+        params: list[Any] = []
+        if state:
+            query += " WHERE state = ?"
+            params.append(state)
+        # Retrieval score is diagnostic only. Completed proposals are ordered
+        # exclusively by AI rule-consensus confidence.
+        query += " ORDER BY confidence DESC, updated_at DESC LIMIT ?"
+        params.append(max(1, limit))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        proposals = []
+        for row in rows:
+            try:
+                proposals.append(json.loads(row["payload_json"]))
+            except json.JSONDecodeError:
+                continue
+        return proposals
+
+    def proposed_market_pair_counts(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT state, COUNT(*) AS count FROM proposed_market_pairs GROUP BY state"
+            ).fetchall()
+        return {str(row["state"]): int(row["count"]) for row in rows}
 
     @staticmethod
     def _pair_from_row(row: sqlite3.Row) -> dict[str, Any]:

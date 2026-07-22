@@ -16,6 +16,7 @@ from market_catalog import market_catalog
 from node_role import is_primary_node, node_role, primary_required_message
 from cache import cache
 from polymarket_redeemer import polymarket_redeemer
+from proposed_markets import proposed_markets_engine
 from settlement_reconciler import settlement_reconciler
 from store import store
 from trading import (
@@ -86,11 +87,13 @@ async def startup_event():
         await bot_controller.start()
         await polymarket_redeemer.start()
         await settlement_reconciler.start()
+        await proposed_markets_engine.start()
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     if is_primary_node():
+        await proposed_markets_engine.shutdown()
         await settlement_reconciler.shutdown()
         await polymarket_redeemer.shutdown()
         await bot_controller.shutdown()
@@ -239,6 +242,29 @@ async def review_pair_candidates(payload: dict[str, Any]):
 @app.get("/api/ai/status")
 async def get_ai_status():
     return pair_review_status()
+
+
+@app.get("/api/proposed-markets")
+async def list_proposed_markets(limit: int = Query(default=100, ge=1, le=500)):
+    return {
+        "proposals": proposed_markets_engine.accepted(limit),
+        "status": proposed_markets_engine.status(),
+    }
+
+
+@app.get("/api/proposed-markets/status")
+async def proposed_markets_status():
+    return proposed_markets_engine.status()
+
+
+@app.post("/api/proposed-markets/scan")
+async def scan_proposed_markets(max_pairs: int = Query(default=60, ge=1, le=500)):
+    _require_primary_node("Proposed-market verification")
+    try:
+        summary = await proposed_markets_engine.scan_once("manual", max_pairs=max_pairs)
+        return {"summary": summary, "status": proposed_markets_engine.status()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.websocket("/ws/markets")

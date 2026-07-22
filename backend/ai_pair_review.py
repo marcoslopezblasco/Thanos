@@ -1322,10 +1322,96 @@ async def _call_ai_review(client: AiReviewClient, candidate: dict[str, Any]) -> 
     return await _call_chat_review(client, system_prompt, user_payload)
 
 
+async def verify_pair_with_consensus(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Run isolated proposer and skeptic reviews for the precision-first proposal pipeline."""
+    normalized = _normalize_candidate(candidate)
+    clients = _configured_ai_clients()
+    if not clients:
+        return {
+            "status": "unconfigured",
+            "verdict": "uncertain",
+            "confidence": 0.0,
+            "yesMapping": "unknown",
+            "preferred": False,
+            "summary": "Precision verification requires a configured AI reviewer.",
+            "settlementAnalysis": "No proposal is surfaced without two completed rule reviews.",
+            "riskFlags": ["ai_not_configured"],
+            "model": "none",
+        }
+
+    client = clients[0]
+    proposer = await _call_ai_review(client, normalized)
+    skeptic_prompt, skeptic_payload = _skeptic_review_prompt(normalized, proposer)
+    if client.api_style == "responses":
+        skeptic = await _call_responses_review(client, skeptic_prompt, skeptic_payload)
+    else:
+        skeptic = await _call_chat_review(client, skeptic_prompt, skeptic_payload)
+
+    proposer_verdict = str(proposer.get("verdict") or "uncertain")
+    skeptic_verdict = str(skeptic.get("verdict") or "uncertain")
+    proposer_mapping = str(proposer.get("yes_mapping") or "unknown")
+    skeptic_mapping = str(skeptic.get("yes_mapping") or "unknown")
+    consensus = (
+        proposer_verdict in {"analog", "inverse"}
+        and proposer_verdict == skeptic_verdict
+        and proposer_mapping in {"kalshi_yes", "kalshi_no"}
+        and proposer_mapping == skeptic_mapping
+    )
+    confidence = min(float(proposer.get("confidence") or 0), float(skeptic.get("confidence") or 0))
+    risk_flags = list(dict.fromkeys([
+        *(str(flag) for flag in proposer.get("risk_flags") or []),
+        *(str(flag) for flag in skeptic.get("risk_flags") or []),
+        *([] if consensus else ["reviewer_disagreement"]),
+    ]))
+    return {
+        "status": "reviewed",
+        "verdict": proposer_verdict if consensus else "uncertain",
+        "confidence": confidence if consensus else min(confidence, 0.5),
+        "yesMapping": proposer_mapping if consensus else "unknown",
+        "preferred": bool(consensus and proposer.get("preferred") and skeptic.get("preferred")),
+        "summary": str(proposer.get("summary") or ""),
+        "settlementAnalysis": str(skeptic.get("settlement_analysis") or proposer.get("settlement_analysis") or ""),
+        "riskFlags": risk_flags,
+        "model": f"consensus:{client.provider}:{client.model}",
+        "proposer": proposer,
+        "skeptic": skeptic,
+    }
+
+
+def _skeptic_review_prompt(candidate: dict[str, Any], proposer: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    system_prompt = (
+        "You are the independent adversarial verifier for a prediction-market arbitrage pair. "
+        "Your comparison of the original resolution conditions is authoritative; ignore the retrieval score. "
+        "Read both original titles and complete resolution rules. Try to construct a plausible outcome "
+        "where the proposed hedge diverges because of event identity, scope, time period, threshold, "
+        "postponement, cancellation, tie treatment, source, or resolution timing. Do not defer to the "
+        "first reviewer. Venue close dates, settlement timestamps, and delays while a venue waits for "
+        "confirmation are operational metadata and are not mismatches. Only treat a date as material when "
+        "the written resolution criteria use it to define a different real-world observation window or event. "
+        "Mark analog or inverse only if you cannot find a material payout counterexample. "
+        "Use uncertain whenever either rule set is incomplete. Return only JSON matching the schema."
+    )
+    return system_prompt, {
+        "task": "Independently falsify or confirm settlement equivalence across every material outcome.",
+        "candidate": candidate,
+        "proposer_claim": proposer,
+        "required_json_fields": {
+            "verdict": sorted(VALID_VERDICTS),
+            "confidence": "number from 0 to 1",
+            "yes_mapping": sorted(VALID_YES_MAPPINGS),
+            "preferred": "true only when equivalence survives adversarial review",
+            "summary": "short independent judgment",
+            "settlement_analysis": "state the strongest counterexample considered and why it does or does not apply",
+            "risk_flags": "array of short snake_case strings",
+        },
+    }
+
+
 def _review_prompt(candidate: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     system_prompt = (
         "You review prediction-market candidate pairs for arbitrage discovery. "
-        "Decide whether the two markets settle on the same real-world proposition, "
+        "Your resolution-rule analysis is authoritative; discovery similarity is only a retrieval hint "
+        "and must not influence the verdict. Decide whether the two markets settle on the same real-world proposition, "
         "including whether one side is the inverse of the other. Read titles, outcomes, "
         "rules, close dates, and settlement criteria carefully. Do not discard merely "
         "because wording, venue terminology, close dates, or UI labels differ. Only mark "
